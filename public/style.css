@@ -2216,3 +2216,48 @@ main {
 .program-card .program-info {
   flex: 1;
 }
+
+/* ---------------------------------------------------------------------------
+   Touch in the terminal
+   --------------------------------------------------------------------------- */
+
+/* Nothing behind an open terminal can scroll. */
+html.terminal-open,
+html.terminal-open body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+/* The terminal handles every touch gesture itself (scroll, flick, pinch);
+   taps still focus it and bring up the keyboard. */
+.terminal-container {
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+/* Scrollable panels stop at their ends instead of scrolling the page. */
+.modal-content,
+.terminal-select-text,
+.devices-list {
+  overscroll-behavior: contain;
+}
+
+.terminal-scroll-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 3;
+  width: 44px;
+  height: 44px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(47, 128, 237, 0.92);
+  color: #fff;
+  font-size: 1.3rem;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+
+.terminal-scroll-bottom.hidden {
+  display: none;
+}

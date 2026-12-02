@@ -800,6 +800,115 @@ function setFontSize(size) {
   refitTerminal();
 }
 
+// ---------------------------------------------------------------------------
+// Touch: swipe to scroll, flick for momentum, pinch to zoom.
+//
+// xterm.js only scrolls its own scrollback on touch, from a listener that can't
+// always stop the browser, so swipes also scrolled the page behind it, and did
+// nothing at all in full-screen programs (tmux, less, vim) or ones using the
+// mouse. Its wheel handling covers every case (scrollback, mouse reports,
+// arrow keys for full-screen programs), so swipes are turned into wheel events.
+// ---------------------------------------------------------------------------
+const FLICK_MIN_SPEED = 0.25;   // px per ms; slower releases just stop
+const FLICK_FRICTION = 0.95;    // per animation frame
+const PINCH_STEP = 1.15;        // finger-distance ratio per font-size step
+
+const gesture = { lastY: 0, lastX: 0, samples: [], dragging: false, pinch: null, flick: null };
+
+function wheelTerminal(deltaY, x, y) {
+  const s = terminalState;
+  if (!s || !s.term.element || !deltaY) return;
+  s.term.element.dispatchEvent(new WheelEvent('wheel', {
+    deltaY, deltaMode: WheelEvent.DOM_DELTA_PIXEL, clientX: x, clientY: y,
+    bubbles: true, cancelable: true
+  }));
+}
+
+function stopFlick() {
+  if (gesture.flick) cancelAnimationFrame(gesture.flick.frame);
+  gesture.flick = null;
+}
+
+function touchDistance(t) {
+  return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+}
+
+function onTerminalTouchStart(e) {
+  if (!terminalState) return;
+  stopFlick();
+  // Ours alone: xterm's own touch handlers would scroll a second time.
+  e.stopPropagation();
+  if (e.touches.length === 2) {
+    gesture.pinch = { start: touchDistance(e.touches), size: terminalState.term.options.fontSize };
+    gesture.dragging = false;
+    return;
+  }
+  const t = e.touches[0];
+  gesture.lastY = t.clientY;
+  gesture.lastX = t.clientX;
+  gesture.samples = [{ y: t.clientY, time: e.timeStamp }];
+  gesture.dragging = false;
+}
+
+function onTerminalTouchMove(e) {
+  if (!terminalState) return;
+  e.stopPropagation();
+  // Never let the page or the browser's zoom take the gesture.
+  e.preventDefault();
+  if (gesture.pinch && e.touches.length === 2) {
+    const steps = Math.round(Math.log(touchDistance(e.touches) / gesture.pinch.start) / Math.log(PINCH_STEP));
+    const size = gesture.pinch.size + steps;
+    if (size !== terminalState.term.options.fontSize) setFontSize(size);
+    return;
+  }
+  if (e.touches.length !== 1) return;
+  const t = e.touches[0];
+  const dy = gesture.lastY - t.clientY; // finger up = content moves up = later lines
+  if (!gesture.dragging && Math.abs(t.clientY - gesture.samples[0].y) < 6) return; // still a tap
+  gesture.dragging = true;
+  gesture.lastY = t.clientY;
+  gesture.lastX = t.clientX;
+  gesture.samples.push({ y: t.clientY, time: e.timeStamp });
+  if (gesture.samples.length > 6) gesture.samples.shift();
+  wheelTerminal(dy, t.clientX, t.clientY);
+}
+
+function onTerminalTouchEnd(e) {
+  if (!terminalState) return;
+  e.stopPropagation();
+  if (e.touches.length < 2) gesture.pinch = null;
+  if (!gesture.dragging || e.touches.length) return;
+  gesture.dragging = false;
+  // A flick keeps scrolling and slows down, like any other list on the phone.
+  const first = gesture.samples[0];
+  const last = gesture.samples[gesture.samples.length - 1];
+  const elapsed = last.time - first.time;
+  if (elapsed <= 0 || e.timeStamp - last.time > 80) return; // finger rested before lifting
+  let velocity = (first.y - last.y) / elapsed;
+  if (Math.abs(velocity) < FLICK_MIN_SPEED) return;
+  const x = gesture.lastX;
+  const y = gesture.lastY;
+  let previous = performance.now();
+  const step = (now) => {
+    const dt = now - previous;
+    previous = now;
+    wheelTerminal(velocity * dt, x, y);
+    velocity *= Math.pow(FLICK_FRICTION, dt / 16);
+    if (Math.abs(velocity) < 0.02 || !terminalState) { gesture.flick = null; return; }
+    gesture.flick.frame = requestAnimationFrame(step);
+  };
+  gesture.flick = { frame: requestAnimationFrame(step) };
+}
+
+// "↓" appears while you're scrolled up into the history.
+function updateScrollBottomButton() {
+  const s = terminalState;
+  const btn = document.getElementById('terminalScrollBottom');
+  if (!s) { btn.classList.add('hidden'); return; }
+  const buffer = s.term.buffer.active;
+  btn.classList.toggle('hidden', buffer.viewportY >= buffer.baseY);
+}
+
 async function openTerminal(target) {
   closeTerminal();
   const { device, user, persist, command } = target;
@@ -809,6 +918,8 @@ async function openTerminal(target) {
     : `${user ? `${user}@` : ''}${device.name}${persist ? ' (tmux)' : ''}`;
   setTerminalStatus('Connecting…', 'pending');
   terminalModal.classList.remove('hidden');
+  // Lock the dashboard behind the terminal so nothing can scroll it.
+  document.documentElement.classList.add('terminal-open');
   fitToVisualViewport();
 
   try {
@@ -849,14 +960,15 @@ async function openTerminal(target) {
   term.onData((data) => sendInput(applyModifiers(data)));
   term.onWriteParsed(updatePasswordHint);
   term.onCursorMove(updatePasswordHint);
+  // xterm's onScroll only fires for new output, not when you scroll the view.
+  term.onWriteParsed(updateScrollBottomButton);
+  const viewport = term.element.querySelector('.xterm-viewport');
+  if (viewport) viewport.addEventListener('scroll', updateScrollBottomButton, { passive: true });
   term.onResize(({ rows, cols }) => {
     if (state.socket && state.socket.readyState === WebSocket.OPEN) {
       state.socket.send(JSON.stringify({ type: 'resize', rows, cols }));
     }
   });
-  // Tapping the terminal is how you bring the phone keyboard back.
-  container.addEventListener('click', () => term.focus());
-
   connectTerminalSocket(state);
 }
 
@@ -946,6 +1058,9 @@ function closeTerminal() {
     state.term.dispose();
   }
   terminalModal.classList.add('hidden');
+  document.documentElement.classList.remove('terminal-open');
+  stopFlick();
+  document.getElementById('terminalScrollBottom').classList.add('hidden');
   document.getElementById('terminalSelect').classList.add('hidden');
   document.getElementById('terminalPaste').classList.add('hidden');
   closePasswordEntry();
@@ -1001,6 +1116,25 @@ document.addEventListener('DOMContentLoaded', () => {
     const text = document.getElementById('terminalPasteInput').value;
     closeOverlays();
     sendPaste(text);
+  });
+
+  const container = document.getElementById('terminalContainer');
+  // Tapping the terminal is how you bring the phone keyboard back.
+  container.addEventListener('click', () => { if (terminalState) terminalState.term.focus(); });
+  // Capture phase, so these run before (and instead of) xterm's own handlers.
+  container.addEventListener('touchstart', onTerminalTouchStart, { capture: true, passive: true });
+  container.addEventListener('touchmove', onTerminalTouchMove, { capture: true, passive: false });
+  container.addEventListener('touchend', onTerminalTouchEnd, { capture: true, passive: true });
+  container.addEventListener('touchcancel', onTerminalTouchEnd, { capture: true, passive: true });
+  document.getElementById('terminalScrollBottom').addEventListener('click', () => {
+    if (!terminalState) return;
+    stopFlick();
+    // Move the scroll area itself too: a scroll event still queued from a
+    // flick would otherwise put the view straight back where it was.
+    const viewport = terminalState.term.element.querySelector('.xterm-viewport');
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+    terminalState.term.scrollToBottom();
+    terminalState.term.focus();
   });
 
   renderExtraKeys();

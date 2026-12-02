@@ -243,6 +243,11 @@ On a phone:
   straight into the terminal goes through the keyboard's predictive text, which
   can change or add characters and draws what you type at the cursor even where
   sudo hides it. The password is sent with Enter and isn't shown or saved.
+- **Swipe** to scroll the terminal (a flick keeps going), without moving the
+  page behind it. It works in full-screen programs too: `less`, `man` and vim
+  scroll, and in a Keep session (tmux) terminal swiping scrolls tmux's history
+  (mouse mode is turned on for the manager's tmux session only). **↓** jumps
+  back to the newest output. **Pinch** to change the text size.
 - **Select** shows the terminal's text as ordinary text, so long-press selection
   and the phone's Copy work; **Copy all** copies everything. On a computer, text
   you already highlighted with the mouse is copied straight away. In a tmux

@@ -129,8 +129,12 @@ function terminalPolicy({ apiToken, setting }) {
 // connect re-attaches. Falls back to a plain login shell where tmux is missing.
 // A fixed string: nothing from the browser is ever part of the remote command.
 const TMUX_SESSION_NAME = 'manager';
+// Mouse mode is switched on for this session only (not tmux's global
+// settings), so swiping in the browser scrolls tmux's history instead of
+// cycling through shell history.
 const PERSISTENT_SHELL_COMMAND =
-  `if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s ${TMUX_SESSION_NAME}; ` +
+  `if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s ${TMUX_SESSION_NAME} \\; ` +
+  `set-option -t ${TMUX_SESSION_NAME} mouse on; ` +
   'else echo "tmux is not installed here, so this session will not be kept (sudo apt install tmux)."; ' +
   'exec "${SHELL:-/bin/sh}" -l; fi';
 

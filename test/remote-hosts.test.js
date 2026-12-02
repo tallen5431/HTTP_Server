@@ -89,6 +89,9 @@ test('buildSshArgs: keep-session wraps the shell in tmux with a fixed command', 
   assert.ok(args.includes('-t'), 'a remote command needs -t to get a terminal');
   assert.deepStrictEqual(args.slice(-3), ['--', '100.64.0.2', remoteHosts.PERSISTENT_SHELL_COMMAND]);
   assert.match(remoteHosts.PERSISTENT_SHELL_COMMAND, /tmux new-session -A -s manager/);
+  // Swipes scroll tmux's history: mouse on for this session only, never -g.
+  assert.match(remoteHosts.PERSISTENT_SHELL_COMMAND, /\\; set-option -t manager mouse on;/);
+  assert.doesNotMatch(remoteHosts.PERSISTENT_SHELL_COMMAND, /set-option -g/);
   // Falls back to a login shell where tmux is missing.
   assert.match(remoteHosts.PERSISTENT_SHELL_COMMAND, /exec "\$\{SHELL:-\/bin\/sh\}" -l/);
 });
