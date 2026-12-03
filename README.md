@@ -17,6 +17,8 @@ A simple, self-configuring HTTP server manager that automatically detects your n
 - **🔐 Token Login**: Optional access token with an in-UI sign-in (stored per device) — required before exposing the manager beyond your machine
 - **🌍 Remote Access**: Tailscale-aware URLs so you can manage the server and reach your programs from anywhere, privately
 - **❤️ Health Checks**: Live TCP port probing shows *listening* vs *running-but-not-serving* vs *crashed (exit code)* — not just "process alive"
+- **🌙 Dark Mode**: Follows your phone/computer setting; **⚙ Settings → Appearance** can force light or dark (per browser)
+- **📱 Home-screen icon**: In Chrome's menu choose **Add to Home screen**. Over plain `http://` it opens in a browser tab; served over HTTPS (`sudo tailscale serve --bg 3000`, then use the `https://<host>.<tailnet>.ts.net` address) it installs as a full-screen app
 - **⭐ Pin, Sort, Notes**: Pin favourites to the top with ☆, sort by name or running-first (remembered per browser), and give each program a short note shown on its card
 - **⏻ Autostart Toggle**: Flip autostart-on-boot per program right from its card
 - **🔁 Restart on Crash**: Per-program switch; a program that exits with an error is started again after a growing delay, and the manager gives up (and says so) after 5 crashes in 10 minutes

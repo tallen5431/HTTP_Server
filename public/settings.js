@@ -223,6 +223,9 @@ document.addEventListener('DOMContentLoaded', () => {
       document.getElementById(`${key}Remove`).classList.add('hidden');
     });
   }
+  const themeSelect = document.getElementById('themeSelect');
+  themeSelect.value = window.getTheme ? window.getTheme() : 'auto';
+  themeSelect.addEventListener('change', () => window.setTheme && window.setTheme(themeSelect.value));
   document.getElementById('btnDownloadBackup').addEventListener('click', downloadBackup);
   const fileInput = document.getElementById('restoreFile');
   document.getElementById('btnRestoreBackup').addEventListener('click', () => fileInput.click());

@@ -2655,3 +2655,217 @@ html.terminal-open body {
 .search-bar {
   max-width: 540px;
 }
+
+/* ---------------------------------------------------------------------------
+   Dark theme (html.dark, set by theme.js from the system setting or Settings)
+   --------------------------------------------------------------------------- */
+html.dark { color-scheme: dark; }
+
+html.dark body {
+  background: linear-gradient(135deg, #1b1f3a 0%, #2a1b3d 100%);
+}
+
+html.dark header,
+html.dark .toolbar,
+html.dark .program-card,
+html.dark .modal-content,
+html.dark .empty-state,
+html.dark .no-results,
+html.dark .card-menu,
+html.dark .toast,
+html.dark .project-browser {
+  background: #1e2229;
+  color: #e4e7eb;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+html.dark h1,
+html.dark h2,
+html.dark h3,
+html.dark h4,
+html.dark .program-name,
+html.dark .modal-header h2,
+html.dark .device-name,
+html.dark .stat-value,
+html.dark .info-row .value,
+html.dark .form-group label,
+html.dark .quick-item-label,
+html.dark .settings-section h3,
+html.dark .settings-about dd,
+html.dark .empty-state h2,
+html.dark .no-results h2,
+html.dark .device-keep,
+html.dark .card-menu-item,
+html.dark .update-switch,
+html.dark .browser-item {
+  color: #e4e7eb;
+}
+
+html.dark .stat-label,
+html.dark .info-row .label,
+html.dark .connection-status,
+html.dark .device-meta,
+html.dark .settings-help,
+html.dark .settings-status,
+html.dark .update-current,
+html.dark .form-group small,
+html.dark .quick-hint,
+html.dark .quick-item-text code,
+html.dark .devices-section-label,
+html.dark .settings-about dt,
+html.dark .program-note,
+html.dark .optional,
+html.dark .login-intro,
+html.dark .empty-state p,
+html.dark .no-results p,
+html.dark .devices-empty,
+html.dark .device-health-pending {
+  color: #9aa3ad;
+}
+
+html.dark .program-header,
+html.dark .modal-header,
+html.dark .modal-actions,
+html.dark .program-logs,
+html.dark .device-options,
+html.dark .settings-section,
+html.dark .quick-item {
+  border-color: #30353d;
+}
+
+html.dark .device-row {
+  border-color: #353b44;
+  background: #22262d;
+}
+
+html.dark .form-input,
+html.dark .search-input,
+html.dark .log-search,
+html.dark .sort-select,
+html.dark .browser-dir-input,
+html.dark .env-var-row input {
+  background: #15181d;
+  color: #e4e7eb;
+  border-color: #3a4049;
+}
+
+html.dark .form-input::placeholder,
+html.dark .search-input::placeholder,
+html.dark .log-search::placeholder {
+  color: #6f7882;
+}
+
+html.dark .btn-light,
+html.dark .device-settings {
+  background: #2c323a;
+  color: #cfd6dd;
+}
+
+html.dark .btn-light:hover:not(:disabled),
+html.dark .device-settings:hover:not(:disabled),
+html.dark .device-settings.active {
+  background: #3a414a;
+  color: #fff;
+}
+
+html.dark .btn-secondary {
+  background: #4a525c;
+}
+
+html.dark .btn-log-action {
+  border-color: #3a4049;
+  color: #cfd6dd;
+}
+
+html.dark .btn-log-action:hover,
+html.dark .modal-close:hover,
+html.dark .btn-refresh-logs:hover,
+html.dark .btn-close-logs:hover,
+html.dark .btn-clear-search:hover,
+html.dark .card-menu-item:hover,
+html.dark .browser-item:hover,
+html.dark .stats-bar .stat-item:hover {
+  background: #2c323a;
+}
+
+html.dark .modal-close,
+html.dark .btn-refresh-logs,
+html.dark .btn-close-logs {
+  color: #aab2bb;
+}
+
+html.dark .stats-bar .stat-item.active {
+  background: #23284a;
+  box-shadow: inset 0 0 0 1px #3a4170;
+}
+
+html.dark .card-menu-danger { color: #ff8a80; }
+
+html.dark .program-url,
+html.dark .program-name-link { color: #64b5f6; }
+html.dark .settings-link { color: #90caf9; }
+
+/* Status badges */
+html.dark .badge.listening { background: #1d3a24; color: #8fd19e; }
+html.dark .badge.starting { background: #3a3214; color: #f2c94c; }
+html.dark .badge.running { background: #16304a; color: #8cc4ff; }
+html.dark .badge.crashed { background: #3b1d1f; color: #ff9a9a; border-color: #6b2a2e; }
+html.dark .badge.stopped { background: #2c323a; color: #b0bac4; }
+html.dark .badge.unhealthy { background: #3a2614; color: #ffb36b; border-color: #6b4420; }
+
+/* Chips, tags, notices */
+html.dark .device-tag { background: #2a2d4a; color: #b3b8ff; }
+html.dark .device-tag-ssh { background: #1d3a2a; color: #8fd19e; }
+html.dark .health-chip { background: #2c323a; color: #c3ccd5; }
+html.dark .health-chip.warn { background: #3a3214; color: #f2c94c; }
+html.dark .health-chip.bad { background: #3b1d1f; color: #ff9a9a; }
+html.dark .device-summary { color: #9fa8ff; }
+html.dark .device-health-error,
+html.dark .program-restart-row .value { color: #f2c94c; }
+html.dark .program-restart-row.restart-gave-up .value { color: #ff8a80; }
+
+html.dark .devices-notice,
+html.dark .update-note {
+  background: #3a3214;
+  border-color: #5c4f1f;
+  color: #f2d27a;
+}
+
+html.dark .recent-chip {
+  background: #23284a;
+  border-color: #3a4170;
+  color: #e4e7eb;
+}
+
+html.dark .recent-chip:hover:not(:disabled) { background: #2b3160; }
+html.dark .recent-chip-tag { color: #b3b8ff; }
+
+html.dark .quick-chip {
+  background: #17301f;
+  border-color: #2b5a3a;
+  color: #8fd19e;
+}
+
+html.dark .quick-chip:hover:not(:disabled) { background: #1d3a27; }
+
+html.dark .update-commits,
+html.dark .settings-results { background: #15181d; }
+html.dark .update-commits code { color: #b3a6ff; }
+
+html.dark .update-switch {
+  background: #23284a;
+  border-color: #3a4170;
+}
+
+html.dark .update-state.ok,
+html.dark .settings-results li.ok { color: #81c784; }
+html.dark .update-state.available { color: #64b5f6; }
+html.dark .update-state.pending { color: #f2c94c; }
+html.dark .update-state.warn,
+html.dark .settings-results li.bad { color: #ff8a80; }
+
+html.dark .browser-header { background: #262b33; }
+html.dark .switch .slider { background: #4a525c; }
+html.dark .pin-toggle { color: #5f6a75; }
+html.dark .pin-toggle.pinned,
+html.dark .pin-toggle:hover { color: #f9c74f; }
