@@ -12,6 +12,7 @@ const remoteHosts = require('./remote-hosts');
 const quickCommands = require('./remote-hosts/quick-commands');
 const { planRestart } = require('./restart-policy');
 const { createNotifier } = require('./notify');
+const { findPortListener } = require('./port-check');
 
 // Configuration
 const CONFIG_FILE = process.env.CONFIG_FILE || './config.json';
@@ -1143,15 +1144,15 @@ app.get('/api/programs', (req, res) => {
   res.json(status);
 });
 
-app.post('/api/programs/:id/start', requireApiToken, (req, res) => {
+app.post('/api/programs/:id/start', requireApiToken, async (req, res) => {
   try {
     const config = loadConfig();
-    const result = startProgram(req.params.id, config);
+    const result = await startProgramChecked(req.params.id, config);
     res.json({ success: true, data: result });
   } catch (err) {
     appendProgramLog(req.params.id, `[system] Start failed: ${err.message}`);
     broadcastStatus();
-    res.status(400).json({ success: false, error: err.message });
+    res.status(err.code === 'EPORTINUSE' ? 409 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1559,6 +1560,55 @@ async function startProgramWhenPortFree(programId, config, options) {
       await new Promise(r => setTimeout(r, 200));
     }
   }
+  return startProgramChecked(programId, config, options);
+}
+
+// ---------------------------------------------------------------------------
+// Port-in-use check (see port-check.js)
+// ---------------------------------------------------------------------------
+function expectedPortOf(program) {
+  const raw = program && program.env && (program.env.PORT || program.env.port);
+  const port = parseInt(raw, 10);
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
+}
+
+// Throws (code EPORTINUSE) with a message naming whatever already listens on
+// the program's PORT. Programs without a PORT can't be checked and just start.
+async function assertPortFree(programId, config) {
+  const program = getProgramConfig(programId, config);
+  const port = expectedPortOf(program);
+  if (!port) return;
+  let holder = findPortListener(port);
+  if (holder === undefined) holder = (await probePort(port)) ? { pid: null } : null; // no /proc (not Linux)
+  if (!holder) return;
+
+  // Programs are their own process-group leaders (spawned detached), so a
+  // listener in one of their groups names the managed program behind it.
+  let who = null;
+  if (holder.pgrp) {
+    for (const [id, proc] of processes.entries()) {
+      if (proc.isRunning && proc.pid === holder.pgrp) {
+        const other = config.programs.find(p => p.id === id);
+        who = `your program "${other ? other.name : id}"`;
+      }
+    }
+  }
+  if (!who) {
+    who = holder.pid
+      ? `${holder.command || 'a process'} (PID ${holder.pid})`
+      : "another process (run by a different user, so it can't be named)";
+  }
+  const err = new Error(`Port ${port} is already in use by ${who}. Stop that, or change this program's PORT.`);
+  err.code = 'EPORTINUSE';
+  throw err;
+}
+
+// startProgram plus the port check. Every start goes through here except the
+// raw call inside it; a program that's already running gets startProgram's
+// own "already running" error rather than a port complaint about itself.
+async function startProgramChecked(programId, config, options) {
+  const current = processes.get(programId);
+  if (!(current && current.isRunning)) await assertPortFree(programId, config);
   return startProgram(programId, config, options);
 }
 
@@ -1665,22 +1715,24 @@ function handleCrash(programId, desc) {
 }
 
 // Launch all programs marked with autostart: true
-function launchAutostart(config) {
+async function launchAutostart(config) {
   if (!config || !Array.isArray(config.programs)) return;
 
   const autostartPrograms = config.programs.filter(p => p.autostart === true);
   if (autostartPrograms.length === 0) return;
 
   console.log(`\n📦 Autostarting ${autostartPrograms.length} program(s)...`);
-  autostartPrograms.forEach(program => {
+  for (const program of autostartPrograms) {
     try {
-      const result = startProgram(program.id, config);
+      const result = await startProgramChecked(program.id, config);
       console.log(`  ✓ ${program.name} (${program.id}) started [PID ${result.pid}]`);
     } catch (err) {
       console.error(`  ✗ ${program.name} (${program.id}) failed to start: ${err.message}`);
+      appendProgramLog(program.id, `[system] Autostart failed: ${err.message}`);
     }
-  });
+  }
   console.log();
+  broadcastStatus();
 }
 
 // Browse a directory and return discovered projects (without modifying config)

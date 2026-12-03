@@ -21,6 +21,7 @@ A simple, self-configuring HTTP server manager that automatically detects your n
 - **🔁 Restart on Crash**: Per-program switch; a program that exits with an error is started again after a growing delay, and the manager gives up (and says so) after 5 crashes in 10 minutes
 - **🔔 Phone Notifications**: Optional crash alerts through [ntfy](https://ntfy.sh) or a Discord webhook
 - **🗂️ Persistent Logs**: Program output is mirrored to disk, so history survives a manager restart. The log panel follows new output but holds still while you select text or scroll up (tap **New output ↓** to catch up), and has **Copy** and **Download** (the full file, earlier runs included)
+- **🔌 Port Check**: Before starting a program, the manager checks its `PORT` is free and, if not, says what holds it (e.g. `python3 (PID 1234)` or another of your programs) instead of starting it into an "address in use" crash
 - **🛟 Safe Config Saves**: `config.json` is written atomically, so a crash or power cut mid-save can't corrupt it; if it is ever unreadable at startup, the manager runs from the newest good backup instead of refusing to start
 - **🖥️ Tailnet SSH Terminal**: Lists every device on your tailnet and opens an SSH terminal to one in the browser (see [SSH Terminal](#ssh-terminal-for-tailnet-devices))
 

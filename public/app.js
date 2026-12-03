@@ -815,7 +815,7 @@ async function startProgram(id, button) {
     if (result.success) {
       showToast(`Started ${result.data.name || id}`, 'success');
     } else {
-      showToast(`Failed to start: ${result.error}`, 'error');
+      showToast(`Failed to start: ${result.error}`, 'error', 9000); // long enough to read a port message
     }
   } catch (error) {
     if (error.message === 'Unauthorized' || error.message === 'Rate limited') return;
