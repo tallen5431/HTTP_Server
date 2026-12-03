@@ -166,7 +166,10 @@ async function startEverything() {
       PROJECTS_DIR: projects,
       MANAGER_LOG_DIR: path.join(dir, 'logs'),
       MANAGER_QUICK_COMMANDS_FILE: path.join(dir, 'quick-commands.json'),
-      MANAGER_NTFY_URL: `http://127.0.0.1:${ntfyPort}/test-topic`
+      MANAGER_NTFY_URL: `http://127.0.0.1:${ntfyPort}/test-topic`,
+      // Behave as a systemd service: Restart Manager exits for systemd to
+      // restart it, rather than starting a replacement process of its own.
+      INVOCATION_ID: 'test'
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -269,6 +272,7 @@ test('restart on crash and notifications: end to end', async (t) => {
     const count = received.length;
     await api('POST', '/api/restart-manager');
     await waitFor(() => env.child.exitCode !== null, 15000, 'the manager to exit');
+    assert.strictEqual(env.child.exitCode, 75, 'exits with the code systemd restarts on');
     await sleep(300);
     assert.deepStrictEqual(received.slice(count), [], 'no crash notification for programs stopped on the way out');
     assert.doesNotMatch(env.output(), /restarting in/i);

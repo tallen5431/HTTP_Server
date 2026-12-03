@@ -22,6 +22,7 @@ A simple, self-configuring HTTP server manager that automatically detects your n
 - **🔔 Phone Notifications**: Optional crash alerts through [ntfy](https://ntfy.sh) or a Discord webhook
 - **🗂️ Persistent Logs**: Program output is mirrored to disk, so history survives a manager restart. The log panel follows new output but holds still while you select text or scroll up (tap **New output ↓** to catch up), and has **Copy** and **Download** (the full file, earlier runs included)
 - **🔌 Port Check**: Before starting a program, the manager checks its `PORT` is free and, if not, says what holds it (e.g. `python3 (PID 1234)` or another of your programs) instead of starting it into an "address in use" crash
+- **⬆ Update from the UI**: **Update** shows the running version and any new commits, and updates + restarts the manager in one tap (fast-forward only, packages reinstalled only when they changed, rolled back if the new version won't load). After testing a branch, **Switch to main** goes back to regular updates
 - **🛟 Safe Config Saves**: `config.json` is written atomically, so a crash or power cut mid-save can't corrupt it; if it is ever unreadable at startup, the manager runs from the newest good backup instead of refusing to start
 - **🖥️ Tailnet SSH Terminal**: Lists every device on your tailnet and opens an SSH terminal to one in the browser (see [SSH Terminal](#ssh-terminal-for-tailnet-devices))
 
@@ -600,7 +601,9 @@ endpoint below requires the `Authorization: Bearer` header** — only
 **System:**
 - `GET /api/stats` - Get statistics
 - `GET /api/health` - Health check
-- `POST /api/restart-manager` - Restart the manager process (requires auth)
+- `POST /api/restart-manager` - Restart the manager process (requires auth). Under systemd it exits with code 75 for systemd to start it again (refused, with the fix, when the unit's `Restart=` wouldn't); outside systemd it starts its own replacement
+- `GET /api/manager/version` - Running version, new commits on the remote, and whether an update can go ahead (`?check=1` fetches first; `?branch=main` describes switching to main)
+- `POST /api/manager/update` - Fast-forward to the remote, reinstall packages if they changed, verify the new code loads (rolling back if not), and restart. Body `{ "branch": "main" }` switches to main
 
 ### Authentication
 

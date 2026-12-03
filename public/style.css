@@ -2322,3 +2322,105 @@ html.terminal-open body {
 .logs-new.hidden {
   display: none;
 }
+
+/* Update Manager */
+.update-badge {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: #e53935;
+  color: #fff;
+  font-size: 0.72rem;
+  line-height: 18px;
+  text-align: center;
+}
+
+.update-badge.hidden {
+  display: none;
+}
+
+/* Phones: the Update button lives behind "⋯ More", so the dot goes there. */
+.header-more-toggle.has-update {
+  position: relative;
+}
+
+.header-more-toggle.has-update::after {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 7px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #e53935;
+}
+
+.update-current {
+  color: #555;
+  font-size: 0.9rem;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+.update-state {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.update-state.ok { color: #2e7d32; }
+.update-state.available { color: #1565c0; }
+.update-state.pending { color: #8a5a00; }
+.update-state.warn { color: #c62828; font-weight: 500; }
+
+.update-commits {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  background: #f6f8fa;
+  border-radius: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 0.88rem;
+}
+
+.update-commits li {
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+
+.update-commits code {
+  color: #6d5bd0;
+  margin-right: 4px;
+}
+
+.update-commits.hidden,
+.update-note.hidden,
+.update-switch.hidden {
+  display: none;
+}
+
+.update-note {
+  background: #fff8e1;
+  border: 1px solid #ffe08a;
+  color: #7a5b00;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.85rem;
+  margin-bottom: 12px;
+}
+
+.update-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid #cfd8ff;
+  background: #f3f5ff;
+  border-radius: 6px;
+  font-size: 0.88rem;
+  color: #333;
+}

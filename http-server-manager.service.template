@@ -48,6 +48,10 @@ EnvironmentFile=-/etc/http-server-manager.env
 
 ExecStart=__NODE_BIN__ __INSTALL_DIR__/server.js
 Restart=on-failure
+# Restart Manager and Update exit with 75 to be started again: count it as a
+# clean exit that always restarts (rather than a failure).
+RestartForceExitStatus=75
+SuccessExitStatus=75
 RestartSec=10s
 
 # Graceful shutdown: SIGINT triggers the manager's handler, which signals every

@@ -110,6 +110,7 @@ function submitLogin(e) {
   connectWebSocket();
   fetchPrograms();
   fetchDefaultBrowseDir();
+  refreshUpdateBadge();
   showToast('Signed in on this device', 'success', 2500);
 }
 
@@ -169,6 +170,7 @@ async function init() {
   fetchDefaultBrowseDir();
   fetchPrograms();
   connectWebSocket();
+  refreshUpdateBadge();
 }
 
 // Resolve a program URL against the current browser origin.
@@ -1252,15 +1254,17 @@ async function restartManager() {
       body: JSON.stringify({ reason: 'user-request' })
     });
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-
     const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      // e.g. systemd wouldn't start it again: say why instead of a bare failure.
+      showToast(data.error || `Restart failed (HTTP ${response.status})`, 'error', 10000);
+      return;
+    }
     if (data && data.message) {
       showToast(data.message, 'success', 3000);
     }
   } catch (err) {
+    if (err.message === 'Unauthorized' || err.message === 'Rate limited') return;
     console.error('Failed to call /api/restart-manager:', err);
     showToast('Failed to trigger HTTP Server Manager restart', 'error', 4000);
   }

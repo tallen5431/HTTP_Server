@@ -13,6 +13,7 @@ const quickCommands = require('./remote-hosts/quick-commands');
 const { planRestart } = require('./restart-policy');
 const { createNotifier } = require('./notify');
 const { findPortListener } = require('./port-check');
+const { createUpdater, run: runCommand } = require('./self-update');
 
 // Configuration
 const CONFIG_FILE = process.env.CONFIG_FILE || './config.json';
@@ -2416,14 +2417,50 @@ app.post('/api/import-repo', requireApiToken, async (req, res) => {
 });
 
 // Restart manager endpoint
-app.post('/api/restart-manager', requireApiToken, (req, res) => {
-  console.log('[manager] Restart requested via /api/restart-manager');
+// ---------------------------------------------------------------------------
+// Restarting the manager itself (Restart Manager, and after an update)
+// ---------------------------------------------------------------------------
+// Under systemd the manager exits with this code and systemd starts it again:
+// any non-zero code restarts a unit with Restart=on-failure (the shipped
+// template also lists it in RestartForceExitStatus/SuccessExitStatus so it
+// restarts cleanly). Exiting 0 here, as before, left an on-failure unit stopped.
+const RESTART_EXIT_CODE = 75;
+const DEFAULT_BRANCH = 'main';
 
-  res.json({
-    success: true,
-    message: 'HTTP Server Manager restarting…'
-  });
+// The systemd unit we run in, from our own cgroup (null when not a service).
+function systemdUnitName() {
+  if (!process.env.INVOCATION_ID) return null;
+  try {
+    const m = fs.readFileSync('/proc/self/cgroup', 'utf8').match(/([^/\n]+\.service)\s*$/m);
+    return m ? m[1] : null;
+  } catch (_) { return null; }
+}
 
+// Will the manager come back after it exits? Under systemd that depends on the
+// unit's Restart= setting; outside systemd it starts its own replacement.
+async function managerRestartInfo() {
+  if (!process.env.INVOCATION_ID) return { managedBy: 'self', canRestart: true };
+  const unit = systemdUnitName();
+  if (!unit) return { managedBy: 'systemd', canRestart: true, warning: "Couldn't tell which systemd unit runs the manager." };
+  try {
+    const out = await runCommand('systemctl', ['show', unit, '-p', 'Restart', '-p', 'RestartForceExitStatus'], { timeout: 5000 });
+    const props = Object.fromEntries(out.split('\n').map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+    const forced = String(props.RestartForceExitStatus || '').split(/\s+/).includes(String(RESTART_EXIT_CODE));
+    const policy = props.Restart || 'unknown';
+    const canRestart = forced || policy === 'always' || policy === 'on-failure';
+    return {
+      managedBy: 'systemd', unit, restartPolicy: policy, canRestart,
+      warning: canRestart ? null
+        : `systemd won't start the manager again after it exits (${unit} has Restart=${policy}). ` +
+          `Add "Restart=on-failure" under [Service] (sudo systemctl edit ${unit.replace(/\.service$/, '')}), then try again.`
+    };
+  } catch (_) {
+    return { managedBy: 'systemd', unit, canRestart: true, warning: "Couldn't read the unit's Restart= setting." };
+  }
+}
+
+function restartManagerProcess(reason) {
+  console.log(`[manager] Restarting (${reason})`);
   // Signal every child process group before exiting so they aren't orphaned.
   // Orphans keep holding their ports and can no longer be managed; the SIGINT
   // shutdown path does the same. Programs marked autostart come back on relaunch.
@@ -2438,10 +2475,89 @@ app.post('/api/restart-manager', requireApiToken, (req, res) => {
 
   // Give the HTTP response and the SIGTERMs a moment to land, then exit.
   setTimeout(() => {
-    console.log('[manager] Exiting process for restart');
+    if (process.env.INVOCATION_ID) {
+      console.log('[manager] Exiting for systemd to restart');
+      process.exit(RESTART_EXIT_CODE);
+    }
+    // Not a service (e.g. ./start-manager.sh): start a replacement that waits
+    // for this process to let go of the port, then exit.
+    console.log('[manager] Starting a replacement process');
+    const replacement = spawn('/bin/sh', ['-c', 'sleep 2; exec "$0" "$@"', process.execPath, ...process.argv.slice(1)], {
+      cwd: process.cwd(), env: process.env, detached: true, stdio: 'inherit'
+    });
+    replacement.unref();
     process.exit(0);
   }, 1200);
+}
+
+app.post('/api/restart-manager', requireApiToken, async (req, res) => {
+  const restart = await managerRestartInfo();
+  if (!restart.canRestart) return res.status(409).json({ success: false, error: restart.warning });
+  res.json({ success: true, message: 'HTTP Server Manager restarting…' });
+  restartManagerProcess('requested via /api/restart-manager');
 });
+
+// ---------------------------------------------------------------------------
+// Updating the manager (see self-update.js)
+// ---------------------------------------------------------------------------
+const updater = createUpdater({ cwd: __dirname, log: (m) => console.log(m) });
+let updateInProgress = false;
+let lastNotifiedRemote = null;
+
+async function managerVersion({ fetch = false, branch = null } = {}) {
+  const [st, restart] = await Promise.all([updater.status({ fetch, branch }), managerRestartInfo()]);
+  const out = { ...st, restart, defaultBranch: DEFAULT_BRANCH, updateInProgress };
+  if (st.canUpdate && !restart.canRestart) return { ...out, canUpdate: false, reason: restart.warning };
+  return out;
+}
+
+// `?check=1` asks the git remote first; otherwise answers from the last check.
+// `?branch=main` describes switching to that branch instead.
+app.get('/api/manager/version', async (req, res) => {
+  const branch = req.query.branch === DEFAULT_BRANCH ? DEFAULT_BRANCH : null;
+  try {
+    res.json(await managerVersion({ fetch: req.query.check === '1', branch }));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Body: { branch?: "main" } to switch to main instead of updating this branch.
+app.post('/api/manager/update', requireApiToken, async (req, res) => {
+  const branch = req.body && req.body.branch;
+  if (branch && branch !== DEFAULT_BRANCH) {
+    return res.status(400).json({ success: false, error: `Only switching to ${DEFAULT_BRANCH} is supported.` });
+  }
+  if (updateInProgress) return res.status(409).json({ success: false, error: 'An update is already running.' });
+  const restart = await managerRestartInfo();
+  if (!restart.canRestart) return res.status(409).json({ success: false, error: restart.warning });
+  updateInProgress = true;
+  try {
+    const result = await updater.apply({ branch: branch || null });
+    res.json({ success: true, ...result });
+    restartManagerProcess(`updated to ${result.to.slice(0, 7)}`);
+  } catch (err) {
+    updateInProgress = false;
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Look for updates every 6 hours (and once shortly after starting), and send
+// one low-priority notification per new version found.
+async function backgroundUpdateCheck() {
+  try {
+    const st = await updater.status({ fetch: true });
+    if (st.behind > 0 && st.remote && st.remote.commit !== lastNotifiedRemote) {
+      lastNotifiedRemote = st.remote.commit;
+      notifier.notify({
+        title: 'Server Manager update available',
+        message: `${st.behind} new change(s) on ${st.target}: ${st.remote.subject}. Open the manager and tap Update.`,
+        priority: 'low',
+        tags: ['arrow_up']
+      });
+    }
+  } catch (_) { /* offline etc.: try again next time */ }
+}
 
 // Config editing endpoints
 app.put('/api/programs/:id', requireApiToken, (req, res) => {
@@ -2902,12 +3018,21 @@ async function startServer() {
 
     // Also confirms notifications work: restart the service and your phone pings.
     const autostarted = activeConfig.programs.filter(p => p.autostart === true).length;
-    notifier.notify({
-      title: `Server Manager started on ${require('os').hostname()}`,
-      message: `${activeConfig.programs.length} program(s), ${autostarted} set to autostart.`,
-      priority: 'low',
-      tags: ['white_check_mark']
-    });
+    updater.status().then((st) => {
+      const version = st.current ? ` Version ${st.current.shortCommit}${st.branch ? ` (${st.branch})` : ''}.` : '';
+      if (st.current) console.log(`✓ Version ${st.current.shortCommit}${st.branch ? ` on ${st.branch}` : ''}: ${st.current.subject}`);
+      notifier.notify({
+        title: `Server Manager started on ${require('os').hostname()}`,
+        message: `${activeConfig.programs.length} program(s), ${autostarted} set to autostart.${version}`,
+        priority: 'low',
+        tags: ['white_check_mark']
+      });
+    }).catch(() => {});
+
+    const firstCheck = setTimeout(backgroundUpdateCheck, 60 * 1000);
+    const updateTimer = setInterval(backgroundUpdateCheck, 6 * 60 * 60 * 1000);
+    if (firstCheck.unref) firstCheck.unref();
+    if (updateTimer.unref) updateTimer.unref();
   });
 
   // Graceful shutdown
