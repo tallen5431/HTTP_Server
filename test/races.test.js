@@ -248,3 +248,29 @@ test('a crashed program that a restore drops forgets its crash state', async (t)
   await sleep(3000); // past the first restart delay
   assert.strictEqual(m.runs('flaky'), 1, 'the pending restart never fired');
 });
+
+test('Stop force-kills an app that Start.sh left behind and that ignores SIGTERM', async (t) => {
+  const m = await startManager([{ id: 'stubborn', script: "(trap '' TERM; exec sleep 1034) &\nwait" }]);
+  t.after(() => { m.stop(); try { execFileSync('pkill', ['-9', '-f', 'sleep 1034']); } catch (_) { /* none */ } });
+  await m.api('POST', '/api/programs/stubborn/start');
+  await waitFor(() => pgrepCount('sleep 1034') === 1, 5000, 'the app to run');
+  await m.api('POST', '/api/programs/stubborn/stop');
+  await waitFor(() => pgrepCount('sleep 1034') === 0, 15000, 'the app to be killed');
+});
+
+test('a crash restart due during a restore happens once the restore is done', async (t) => {
+  const flaky = await flakyProgram('restore-keep', 1035);
+  const m = await startManager([flaky.def, { id: 'slowstop', script: "trap 'sleep 4; exit 0' TERM\nwhile true; do sleep 0.2; done" }]);
+  t.after(() => { m.stop(); fs.rmSync(flaky.mark, { force: true }); });
+  await m.api('POST', '/api/programs/slowstop/start');
+  await sleep(300);
+  const backup = (await m.api('GET', '/api/backup')).body;
+  backup.config.programs = backup.config.programs.filter(p => p.id === 'flaky');
+  await m.api('POST', '/api/programs/flaky/start');
+  await waitFor(async () => (await m.status('flaky')).restart, 5000, 'the crash'); // restart in 2 s
+  const restoring = m.api('POST', '/api/backup/restore', backup); // ~4 s
+  assert.strictEqual((await restoring).status, 200);
+  await waitFor(async () => (await m.status('flaky')).status === 'running', 8000, 'the delayed restart');
+  assert.strictEqual(m.runs('flaky'), 2);
+  await m.api('POST', '/api/programs/flaky/stop');
+});

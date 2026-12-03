@@ -96,19 +96,27 @@ async function migrateLocalLogins(devices) {
   let allDone = true;
   const localKeys = (id) => [`sshUser:${id}`, `sshPersist:${id}`];
   try {
-    for (const device of devices) {
+    // Every row shows its old value straight away (the rows are drawn right
+    // after this call); the hand-overs then go one at a time.
+    const work = devices.map((device) => {
       let user = '';
       try { user = localStorage.getItem(`sshUser:${device.id}`) || ''; } catch (_) { /* unavailable */ }
       const persist = readPref(`sshPersist:${device.id}`, false) === true;
-      if ((user || persist) && !deviceSettingsById[device.id]) {
-        const shown = { user, persist };
-        deviceSettingsById[device.id] = shown;
-        const ok = await sendDeviceSettings(device.id, user, persist, { quiet: true, onlyIf: shown });
-        if (!ok) {
+      if (!(user || persist) || deviceSettingsById[device.id]) return { device, shown: null };
+      const shown = { user, persist };
+      deviceSettingsById[device.id] = shown;
+      return { device, shown };
+    });
+    for (const { device, shown } of work) {
+      // Edited in the meantime: that save covers it.
+      if (shown && deviceSettingsById[device.id] === shown) {
+        const ok = await sendDeviceSettings(device.id, shown.user, shown.persist, { quiet: true, onlyIf: shown });
+        if (ok !== true) {
           // Undo only what we showed: not a value typed in the meantime.
           if (deviceSettingsById[device.id] === shown) delete deviceSettingsById[device.id];
-          allDone = false;
-          continue;
+          // Offline and the like: try again next time. A name the manager
+          // refuses (old versions accepted anything) never will be: drop it.
+          if (ok !== 'rejected') { allDone = false; continue; }
         }
       }
       try { localKeys(device.id).forEach(k => localStorage.removeItem(k)); } catch (_) { /* unavailable */ }
@@ -137,14 +145,19 @@ async function sendDeviceSettings(deviceId, user, persist, { quiet = false, only
       body: JSON.stringify({ user, persist })
     });
     const body = await res.json();
-    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const e = new Error(body.error || `HTTP ${res.status}`);
+      e.status = res.status;
+      throw e;
+    }
     if (!onlyIf || deviceSettingsById[deviceId] === onlyIf) {
       deviceSettingsById[deviceId] = { user: body.settings.user || '', persist: body.settings.persist === true };
     }
     return true;
   } catch (err) {
     if (!quiet && err.message !== 'Unauthorized') showToast(`Couldn't save settings: ${err.message}`, 'error');
-    return false;
+    // 'rejected': the manager refused the value itself (not a passing failure).
+    return err.status === 400 ? 'rejected' : false;
   }
 }
 
@@ -155,7 +168,7 @@ function saveDeviceSettings(deviceId, user, persist, { now = false, onSaved } = 
   clearTimeout(pendingSettingSaves.get(deviceId));
   const send = () => {
     pendingSettingSaves.delete(deviceId);
-    sendDeviceSettings(deviceId, user, persist).then(ok => { if (ok && onSaved) onSaved(); });
+    sendDeviceSettings(deviceId, user, persist).then(ok => { if (ok === true && onSaved) onSaved(); });
   };
   if (now) send();
   else pendingSettingSaves.set(deviceId, setTimeout(send, 700));

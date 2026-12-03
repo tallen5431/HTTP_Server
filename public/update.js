@@ -162,6 +162,7 @@ async function runUpdate(branch = null) {
   document.getElementById('btnCheckUpdates').disabled = true;
   document.getElementById('btnSwitchMain').disabled = true;
   setUpdateState('Updating… (installing packages, if needed, can take a minute)', 'pending');
+  let serverAnswered = false; // a reply from the manager itself, not a dropped connection or a proxy page
   try {
     const res = await api('/api/manager/update', {
       method: 'POST',
@@ -169,6 +170,7 @@ async function runUpdate(branch = null) {
       body: JSON.stringify(branch ? { branch } : {})
     });
     const result = await res.json();
+    serverAnswered = true;
     if (!res.ok || !result.success) throw new Error(result.error || `HTTP ${res.status}`);
     if (result.manualRestart) {
       updateBusy = false;
@@ -187,9 +189,12 @@ async function runUpdate(branch = null) {
     setUpdateState(err.message, 'warn');
     // Only say "unchanged" when the server says so: an update that couldn't be
     // fully undone needs attention.
-    showToast(/didn't fully work/.test(err.message)
-      ? 'Update failed and could not be fully undone: see the Update dialog'
-      : 'Update failed; the manager was left as it was', 'error', 8000);
+    let toast;
+    if (/didn't fully work/.test(err.message)) toast = 'Update failed and could not be fully undone: see the Update dialog';
+    else if (!serverAnswered) toast = "Couldn't tell whether the update went through. Wait a minute, then reopen this dialog to check.";
+    else if (/undone/.test(err.message)) toast = 'Update failed and was undone; the manager is as it was';
+    else toast = 'Update not applied';
+    showToast(toast, 'error', 8000);
     if (lastVersion) document.getElementById('btnApplyUpdate').disabled = !lastVersion.canUpdate;
   }
   return true;

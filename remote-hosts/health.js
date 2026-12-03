@@ -31,13 +31,17 @@ const HEALTH_SCRIPT = [
   // probes exclude a made-up type, so a tmpfs root still passes them.
   // Mount points can contain spaces (even several in a row): with GNU df the
   // mount is the last column, taken as the rest of the line after the three
-  // number columns; otherwise everything from field 6 on.
+  // number columns; otherwise everything from field 6 on. `/` is always
+  // listed as well (a tmpfs or overlay root would be filtered out); the
+  // parser drops the duplicate. Header lines are skipped by their non-numeric
+  // size column.
   'X="-x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs"',
   'if df -k --output=target -x zzfake / >/dev/null 2>&1; then',
-  "  df -k --output=size,avail,pcent,target $X 2>/dev/null | awk 'NR>1 {m=$0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ /, \"\", m); sub(/^ +/, \"\", m); print \"disk=\"m\"|\"$1\"|\"$2\"|\"$3}'",
+  "  { df -k --output=size,avail,pcent,target $X; df -k --output=size,avail,pcent,target /; } 2>/dev/null | " +
+    "awk '$1 ~ /^[0-9]+$/ {m=$0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ /, \"\", m); sub(/^ +/, \"\", m); print \"disk=\"m\"|\"$1\"|\"$2\"|\"$3}'",
   'else',
   '  if df -P -k -x zzfake / >/dev/null 2>&1; then DF="df -P -k $X"; else DF="df -P -k /"; fi',
-  "  $DF 2>/dev/null | awk 'NR>1 {m=$6; for (i=7; i<=NF; i++) m=m\" \"$i; print \"disk=\"m\"|\"$2\"|\"$4\"|\"$5}'",
+  "  { $DF; df -P -k /; } 2>/dev/null | awk '$2 ~ /^[0-9]+$/ {m=$6; for (i=7; i<=NF; i++) m=m\" \"$i; print \"disk=\"m\"|\"$2\"|\"$4\"|\"$5}'",
   'fi',
   // Read-only mounts are often full by design (images, bind mounts): never alert on them.
   "[ -r /proc/mounts ] && awk '$4 ~ /(^|,)ro(,|$)/ {print \"ro=\"$2}' /proc/mounts",

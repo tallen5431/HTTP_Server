@@ -185,9 +185,22 @@ function busyReason() {
 }
 // Is anything left of a program's process group (the bash leader may be gone
 // while an app it started without `exec` keeps running)?
+// Zombies don't count: when the manager is a container's PID 1, orphans that
+// exited are reparented to it and may never be reaped, yet kill(-pgid, 0)
+// still finds them.
 function processGroupAlive(pgid) {
   if (!pgid) return false;
-  try { process.kill(-pgid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+  try { process.kill(-pgid, 0); } catch (err) { if (err.code !== 'EPERM') return false; }
+  let entries;
+  try { entries = fs.readdirSync('/proc'); } catch (_) { return true; } // no /proc (macOS): trust kill()
+  for (const d of entries) {
+    if (!/^\d+$/.test(d)) continue;
+    let stat;
+    try { stat = fs.readFileSync(`/proc/${d}/stat`, 'utf8'); } catch (_) { continue; }
+    const f = stat.slice(stat.lastIndexOf(')') + 2).split(' '); // f[0] state, f[2] pgrp
+    if (Number(f[2]) === pgid && f[0] !== 'Z' && f[0] !== 'X') return true;
+  }
+  return false;
 }
 // Destination paths with an import/update in flight, so two concurrent imports of
 // the same folder can't race (one clone's failure-cleanup deleting the other's
@@ -1231,6 +1244,16 @@ app.use('/api', (req, res, next) => {
   return requireApiToken(req, res, next);
 });
 
+// While a backup is being restored (a few seconds), nothing else may change the
+// program list or settings: a write landing in the middle would be overwritten
+// by the restore, or overwrite it. Reading and stopping are fine.
+const ALLOWED_DURING_RESTORE = [/^\/programs\/[^/]+\/stop$/, /^\/settings\/notifications\/test$/];
+app.use('/api', (req, res, next) => {
+  if (maintenance !== 'restore' || req.method === 'GET' || req.method === 'HEAD') return next();
+  if (req.path === '/backup/restore' || ALLOWED_DURING_RESTORE.some(re => re.test(req.path))) return next();
+  return res.status(409).json({ success: false, error: MAINTENANCE_BUSY.restore });
+});
+
 // ---------------------------------------------------------------------------
 // Authentication & rate limiting
 // ---------------------------------------------------------------------------
@@ -1538,7 +1561,10 @@ app.get('/api/settings', async (req, res) => {
 // it is, an empty one goes back to the environment's value.
 app.put('/api/settings/notifications', requireApiToken, async (req, res) => {
   try {
-    settingsStore.updateNotificationSettings(SETTINGS_FILE, req.body || {});
+    // Only the fields a person edits: which server a token belongs to is
+    // worked out here, never taken from the request.
+    const { ntfyUrl, ntfyToken, discordWebhook } = req.body || {};
+    settingsStore.updateNotificationSettings(SETTINGS_FILE, { ntfyUrl, ntfyToken, discordWebhook });
   } catch (err) {
     return res.status(400).json({ success: false, error: err.message });
   }
@@ -1641,9 +1667,13 @@ app.post('/api/backup/restore', requireApiToken, async (req, res) => {
     try { currentIds = loadConfig().programs.map(p => p.id); } catch (_) { /* unreadable: still clean up what we know */ }
     const dropped = new Set([...currentIds, ...processes.keys(), ...pendingRestarts.keys(), ...restartGaveUp.keys(), ...lastExit.keys()]
       .filter(id => !keep.has(id)));
+    // Crash state first, for all of them at once: a restart timer firing while
+    // an earlier one is being stopped must find itself cancelled.
     for (const id of dropped) {
       resetCrashTracking(id);
       lastExit.delete(id);
+    }
+    for (const id of dropped) {
       const proc = processes.get(id);
       if (proc && proc.isRunning) {
         appendProgramLog(id, '[system] Stopped: not in the restored backup');
@@ -1665,7 +1695,10 @@ app.post('/api/backup/restore', requireApiToken, async (req, res) => {
     settingsStore.updateNotificationSettings(SETTINGS_FILE, {
       ntfyUrl: clean.notifications.ntfyUrl || '',
       ntfyToken: clean.notifications.ntfyToken || '',
-      discordWebhook: clean.notifications.discordWebhook || ''
+      discordWebhook: clean.notifications.discordWebhook || '',
+      // The server the token was saved for travels with it (none in older
+      // backups: then it's only used with a Settings-page URL, as before).
+      ntfyTokenHost: typeof clean.notifications.ntfyTokenHost === 'string' ? clean.notifications.ntfyTokenHost : ''
     });
     notifier = buildNotifier();
     console.log(`[manager] Restored a backup (${clean.config.programs.length} programs); previous state saved to ${safety}`);
@@ -1849,7 +1882,9 @@ function startProgram(programId, config, { auto = false } = {}) {
   proc.on('error', (err) => {
     appendProgramLog(programId, `[system] Process failed to start: ${err.message}`);
     proc.isRunning = false;
-    if (proc.killTimer) { clearTimeout(proc.killTimer); proc.killTimer = null; }
+    // After a Stop, keep the force-kill timer while anything of the group is
+    // left (an app Start.sh ran without `exec` can outlive bash).
+    if (proc.killTimer && !(proc.stoppedByUser && processGroupAlive(proc.pid))) { clearTimeout(proc.killTimer); proc.killTimer = null; }
     // Only mutate shared state if this proc is still the registered one (see the
     // exit handler below for the delete/re-add race this guards against).
     if (processes.get(programId) !== proc) return;
@@ -1864,7 +1899,9 @@ function startProgram(programId, config, { auto = false } = {}) {
 
     // proc-local bookkeeping is always safe.
     proc.isRunning = false;
-    if (proc.killTimer) { clearTimeout(proc.killTimer); proc.killTimer = null; }
+    // After a Stop, keep the force-kill timer while anything of the group is
+    // left (an app Start.sh ran without `exec` can outlive bash).
+    if (proc.killTimer && !(proc.stoppedByUser && processGroupAlive(proc.pid))) { clearTimeout(proc.killTimer); proc.killTimer = null; }
 
     // But only touch the shared registry/lastExit if THIS proc is still the one
     // registered for the id. After a delete-then-re-add (same folder → same id),
@@ -1963,8 +2000,15 @@ function stopProgramAndWait(programId, timeoutMs = 12000) {
     }
     let settled = false;
     const done = () => { if (settled) return; settled = true; resolve(); };
-    proc.once('exit', done);
-    // Safety net: SIGKILL lands at 10s, so exit should fire well before this.
+    // bash exiting isn't enough: wait for the rest of its process group too
+    // (the force-kill at 10s takes care of a stubborn one).
+    const waitGroup = () => {
+      if (settled) return;
+      if (!processGroupAlive(proc.pid)) return done();
+      setTimeout(waitGroup, 100);
+    };
+    proc.once('exit', waitGroup);
+    // Safety net: SIGKILL lands at 10s, so everything should be gone before this.
     const t = setTimeout(done, timeoutMs);
     if (t.unref) t.unref();
     try {
@@ -2139,8 +2183,10 @@ function handleCrash(programId, desc) {
     inFlight: false, cancelled: false
   };
   const shouldAbort = () => entry.cancelled || managerShuttingDown;
-  entry.timer = setTimeout(async () => {
+  let retryLater = false;
+  const attempt = async () => {
     entry.inFlight = true;
+    retryLater = false;
     try {
       if (shouldAbort()) return;
       const current = processes.get(programId);
@@ -2155,17 +2201,28 @@ function handleCrash(programId, desc) {
       } catch (err) {
         // Started by hand meanwhile, cancelled, or the manager is going down:
         // nothing went wrong with the program itself.
-        if (shouldAbort() || ['EALREADY', 'ESHUTDOWN', 'ERESTORING'].includes(err.code)) return;
+        if (err.code === 'ERESTORING' && !shouldAbort()) {
+          // A backup is being restored: try again once it's done (a program
+          // the restore drops has this restart cancelled meanwhile).
+          entry.inFlight = false;
+          entry.at = Date.now() + 2000;
+          entry.timer = setTimeout(attempt, 2000);
+          if (entry.timer.unref) entry.timer.unref();
+          retryLater = true;
+          return;
+        }
+        if (shouldAbort() || ['EALREADY', 'ESHUTDOWN'].includes(err.code)) return;
         // Couldn't even launch (Start.sh gone, port taken...): counts as another crash.
         appendProgramLog(programId, `[system] Automatic restart failed: ${err.message}`);
         if (pendingRestarts.get(programId) === entry) pendingRestarts.delete(programId);
         handleCrash(programId, `a failed start (${err.message})`);
       }
     } finally {
-      if (pendingRestarts.get(programId) === entry) pendingRestarts.delete(programId);
+      if (!retryLater && pendingRestarts.get(programId) === entry) pendingRestarts.delete(programId);
       broadcastStatus();
     }
-  }, plan.delayMs);
+  };
+  entry.timer = setTimeout(attempt, plan.delayMs);
   if (entry.timer.unref) entry.timer.unref();
   pendingRestarts.set(programId, entry);
 }
@@ -2212,6 +2269,8 @@ async function launchAutostart(config) {
 // Regenerate config.json from a projects directory, preserving per-program URL
 // overrides for programs matched by ID. Shared by /api/rediscover and /api/import-repo.
 function runRediscovery(projectsDir) {
+  // An import's clone can outlast the start of a restore: don't write over it.
+  if (maintenance === 'restore') throw new Error(MAINTENANCE_BUSY.restore);
   if (!projectsDir) {
     throw new Error('No projects directory specified. Set PROJECTS_DIR or pass projectsDir.');
   }
@@ -2912,7 +2971,8 @@ function externallySupervised() {
   return process.env.pm_id !== undefined ||           // pm2
     process.env.SUPERVISOR_ENABLED === '1' ||          // supervisord
     process.env.MANAGER_SUPERVISED === '1' ||          // anything else (see README)
-    process.pid === 1;                                 // a container's main process: its restart policy decides
+    process.pid === 1 ||                               // a container's main process: its restart policy decides
+    fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv'); // docker / podman (also under tini, npm or sh)
 }
 
 // Started by hand in a terminal (./start-manager.sh): a replacement process
@@ -2935,7 +2995,11 @@ function startedFromTerminal() {
 
 async function managerRestartInfo() {
   if (!process.env.INVOCATION_ID) {
-    if (externallySupervised()) return { managedBy: 'supervisor', canRestart: true };
+    // pm2 / supervisord / MANAGER_SUPERVISED are explicit; a container is only
+    // a guess, and someone running the manager by hand in a dev container's
+    // terminal needs the terminal answer instead.
+    const explicit = process.env.pm_id !== undefined || process.env.SUPERVISOR_ENABLED === '1' || process.env.MANAGER_SUPERVISED === '1';
+    if (explicit) return { managedBy: 'supervisor', canRestart: true };
     if (startedFromTerminal()) {
       return {
         managedBy: 'terminal', canRestart: false, manualRestart: true,
@@ -2943,6 +3007,7 @@ async function managerRestartInfo() {
           'Restart it there (Ctrl+C, then ./start-manager.sh), or install it as a service with ./install-service.sh.'
       };
     }
+    if (externallySupervised()) return { managedBy: 'supervisor', canRestart: true };
     return { managedBy: 'self', canRestart: true };
   }
   const unit = systemdUnitName();
@@ -3419,14 +3484,15 @@ app.delete('/api/programs/:id', requireApiToken, async (req, res) => {
       processes.delete(programId);
     }
 
-    // Remove from config
-    config.programs.splice(programIndex, 1);
-
-    // Backup existing config
-    backupConfigFile();
-
-    // Save updated config
-    writeConfigFile(config);
+    // Remove from config. Read it again: the stop above may have waited, and
+    // the list may have changed meanwhile (we write only what we were asked).
+    const fresh = structuredClone(loadConfig());
+    const freshIndex = fresh.programs.findIndex(p => p.id === programId);
+    if (freshIndex !== -1) {
+      fresh.programs.splice(freshIndex, 1);
+      backupConfigFile();
+      writeConfigFile(fresh);
+    }
     console.log(`[manager] Removed program: ${programId}`);
 
     // Clear cache

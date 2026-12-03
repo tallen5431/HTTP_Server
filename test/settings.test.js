@@ -22,17 +22,17 @@ test('settings store: validates, saves owner-only, clears back to the env value'
     assert.throws(() => settingsStore.updateNotificationSettings(file, { ntfyUrl: 'https://ntfy.sh/ok', ntfyToken: 'a b' }), /spaces/);
     assert.deepStrictEqual(settingsStore.loadSettings(file), { notifications: {} }, 'a rejected save writes nothing');
 
-    settingsStore.updateNotificationSettings(file, { ntfyUrl: ' https://ntfy.sh/topic1 ', ntfyToken: 'tk_secret' });
+    const env = { MANAGER_NTFY_URL: 'https://ntfy.sh/from-env', MANAGER_DISCORD_WEBHOOK: 'https://discord.example/hook' };
+    settingsStore.updateNotificationSettings(file, { ntfyUrl: ' https://ntfy.sh/topic1 ', ntfyToken: 'tk_secret' }, env);
     assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
     let s = settingsStore.loadSettings(file);
     assert.deepStrictEqual(s.notifications, { ntfyUrl: 'https://ntfy.sh/topic1', ntfyToken: 'tk_secret', ntfyTokenHost: 'ntfy.sh' });
 
-    const env = { MANAGER_NTFY_URL: 'https://ntfy.sh/from-env', MANAGER_DISCORD_WEBHOOK: 'https://discord.example/hook' };
     let eff = settingsStore.effectiveNotificationConfig(s, env);
     assert.deepStrictEqual(eff.sources, { ntfyUrl: 'settings', ntfyToken: 'settings', discordWebhook: 'env' });
     assert.strictEqual(eff.config.ntfyUrl, 'https://ntfy.sh/topic1');
 
-    settingsStore.updateNotificationSettings(file, { ntfyUrl: '' }); // token untouched (undefined)
+    settingsStore.updateNotificationSettings(file, { ntfyUrl: '' }, env); // token untouched (undefined); same server
     s = settingsStore.loadSettings(file);
     eff = settingsStore.effectiveNotificationConfig(s, env);
     assert.strictEqual(eff.config.ntfyUrl, 'https://ntfy.sh/from-env');
@@ -209,20 +209,48 @@ test('an ntfy token is only ever sent to the server it was saved for', () => {
     settingsStore.updateNotificationSettings(file, { ntfyToken: 'tk_home' }, env);
     let eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), env);
     assert.deepStrictEqual([eff.config.ntfyUrl, eff.config.ntfyToken], ['https://ntfy.home.example/alerts', 'tk_home']);
-    // Point at another server: the saved token must not follow it there.
+    // Point at another server: the saved token must not follow it there, and
+    // isn't kept out of sight either.
     settingsStore.updateNotificationSettings(file, { ntfyUrl: 'https://ntfy.sh/elsewhere' }, env);
     eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), env);
     assert.deepStrictEqual([eff.config.ntfyToken, eff.sources.ntfyToken], ['', null]);
-    // Back to the home server: its token applies again.
+    assert.strictEqual(settingsStore.loadSettings(file).notifications.ntfyToken, undefined);
+    // Back on the env file's server: the env file's own token fits it.
     settingsStore.updateNotificationSettings(file, { ntfyUrl: 'https://ntfy.home.example/other' }, env);
     eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), env);
-    assert.strictEqual(eff.config.ntfyToken, 'tk_home');
+    assert.deepStrictEqual([eff.config.ntfyToken, eff.sources.ntfyToken], ['tk_env', 'env']);
     // A token saved for a Settings URL isn't sent to the env file's server when that URL is cleared...
     settingsStore.updateNotificationSettings(file, { ntfyUrl: 'https://ntfy.sh/mine', ntfyToken: 'tk_mine' }, env);
     settingsStore.updateNotificationSettings(file, { ntfyUrl: '' }, env);
     eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), env);
     // ...the env file's own token, which fits that server, is used instead.
     assert.deepStrictEqual([eff.config.ntfyUrl, eff.config.ntfyToken, eff.sources.ntfyToken], ['https://ntfy.home.example/alerts', 'tk_env', 'env']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ntfy tokens saved before hosts were recorded, and restored ones, keep their server', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'settings-legacy-'));
+  const file = path.join(dir, 'settings.json');
+  try {
+    // An older settings.json: URL and token, no host.
+    fs.writeFileSync(file, JSON.stringify({ notifications: { ntfyUrl: 'https://ntfy.home.example/a', ntfyToken: 'tk_old' } }));
+    let eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), {});
+    assert.strictEqual(eff.config.ntfyToken, 'tk_old', 'still works as before');
+    settingsStore.updateNotificationSettings(file, { ntfyUrl: 'https://ntfy.sh/b' }, {});
+    eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), {});
+    assert.strictEqual(eff.config.ntfyToken, '', 'not sent to the new server');
+
+    // A restore passes the backup's host along instead of guessing from today's URL.
+    const env = { MANAGER_NTFY_URL: 'https://ntfy.sh/x' };
+    settingsStore.updateNotificationSettings(file, { ntfyUrl: '', ntfyToken: 'tk_home', ntfyTokenHost: 'ntfy.home.example' }, env);
+    eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), env);
+    assert.deepStrictEqual([eff.config.ntfyUrl, eff.config.ntfyToken], ['https://ntfy.sh/x', ''], 'the env server never gets it');
+    // An old backup without a host: only with a Settings-page URL, as before.
+    settingsStore.updateNotificationSettings(file, { ntfyUrl: '', ntfyToken: 'tk_home', ntfyTokenHost: '' }, env);
+    eff = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(file), env);
+    assert.strictEqual(eff.config.ntfyToken, '');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

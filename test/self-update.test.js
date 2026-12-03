@@ -418,3 +418,14 @@ test('switching to a branch the remote does not have says so (not "couldn\'t rea
   assert.strictEqual(st.canUpdate, false);
   assert.strictEqual(st.reason, 'The git remote has no branch "no-such-branch".');
 });
+
+test('a backup left half-deleted by an earlier restart is cleaned up by the next update', async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  const stale = path.join(r.checkout, 'node_modules.before-update.old-1-1700000000000');
+  fs.mkdirSync(path.join(stale, 'pkg'), { recursive: true });
+  fs.mkdirSync(path.join(r.checkout, 'node_modules'), { recursive: true });
+  r.publish('package-lock.json', '{"lockfileVersion":3,"v":9}\n', 'deps');
+  await createUpdater({ cwd: r.checkout, installDeps: async () => {}, smokeTest: async () => {} }).apply();
+  assert.ok(!fs.existsSync(stale));
+});

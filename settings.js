@@ -52,9 +52,13 @@ function checkNotificationValue(key, value) {
 
 // `input` fields: undefined = leave as is, '' = clear (back to the env value).
 // Everything is checked before anything is written.
+// `input.ntfyTokenHost` (restore only): the server a restored token belongs to.
 function updateNotificationSettings(file, input, env = process.env) {
   const settings = loadSettings(file);
   const n = { ...settings.notifications };
+  // A token saved before hosts were recorded was only ever used with the
+  // Settings URL: it belongs to that server.
+  if (n.ntfyToken && !n.ntfyTokenHost && n.ntfyUrl) n.ntfyTokenHost = urlHost(n.ntfyUrl) || undefined;
   const changes = [];
   for (const key of Object.keys(NOTIFICATION_ENV)) {
     if (input[key] === undefined) continue;
@@ -68,10 +72,19 @@ function updateNotificationSettings(file, input, env = process.env) {
   }
   // A token belongs to the server it was entered for: remember that server,
   // so it's never sent to a different one if the topic URL changes later.
-  if (changes.some(([key, value]) => key === 'ntfyToken' && value)) {
+  const tokenSet = changes.some(([key, value]) => key === 'ntfyToken' && value);
+  if (Object.prototype.hasOwnProperty.call(input, 'ntfyTokenHost')) {
+    n.ntfyTokenHost = String(input.ntfyTokenHost || '').trim().toLowerCase() || undefined;
+  } else if (tokenSet) {
     n.ntfyTokenHost = urlHost(n.ntfyUrl || env[NOTIFICATION_ENV.ntfyUrl] || '') || undefined;
+  } else if (changes.some(([key]) => key === 'ntfyUrl') && n.ntfyToken && n.ntfyTokenHost &&
+      n.ntfyTokenHost !== urlHost(n.ntfyUrl || env[NOTIFICATION_ENV.ntfyUrl] || '')) {
+    // Moved to another ntfy server without a new token: the old one can't be
+    // used there, and kept out of sight it could quietly come back later.
+    delete n.ntfyToken;
   }
   if (!n.ntfyToken) delete n.ntfyTokenHost;
+  if (n.ntfyTokenHost === undefined) delete n.ntfyTokenHost;
   const next = { ...settings, notifications: n };
   writeJsonFile(file, next);
   return next;

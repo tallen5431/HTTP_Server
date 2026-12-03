@@ -71,6 +71,13 @@ function moveAsideModules(cwd) {
   const dir = path.join(cwd, MODULES);
   const backup = path.join(cwd, MODULES_BACKUP);
   fs.rmSync(backup, { recursive: true, force: true }); // left over from an interrupted update
+  // Backups whose background delete was cut short by the restart (slow SD
+  // cards): this process's own may still be being deleted, so not those.
+  for (const name of fs.readdirSync(cwd)) {
+    if (name.startsWith(`${MODULES_BACKUP}.old-`) && !name.startsWith(`${MODULES_BACKUP}.old-${process.pid}-`)) {
+      fs.rmSync(path.join(cwd, name), { recursive: true, force: true });
+    }
+  }
   if (!fs.existsSync(dir)) return false;
   fs.renameSync(dir, backup);
   return true;
@@ -223,7 +230,10 @@ function createUpdater({
       await git(['merge', '--ff-only', '--quiet', upstream]);
     } catch (err) {
       // e.g. a local main with commits of its own: put the old branch back.
-      if (st.switching) await tryGit(['checkout', '--quiet', fromBranch]);
+      if (st.switching && (await tryGit(['checkout', '--quiet', fromBranch])) === null) {
+        throw new Error(`Couldn't move to ${upstream} (${err.message}), and undoing it didn't fully work: ` +
+          `the checkout is still on ${st.target}; run "git checkout ${fromBranch}" in ${cwd}.`);
+      }
       throw new Error(`Couldn't move to ${upstream}: ${err.message}`);
     }
     const to = (await commitInfo('HEAD')).commit;
