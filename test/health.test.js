@@ -150,3 +150,26 @@ test('device settings: stored owner-only, validated, cleared when empty', () => 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('parseHealth: mount points with spaces, escaped read-only entries, no duplicate mounts', () => {
+  const h = health.parseHealth([
+    'disk=/media/pi/My Passport|1000|50|95%',
+    'ro=/media/pi/My\\040Passport',
+    'disk=/|100|50|50%',
+    'disk=/|100|50|50%'
+  ].join('\n'));
+  assert.deepStrictEqual(h.disks.map(d => [d.mount, d.readOnly]), [['/', false], ['/media/pi/My Passport', true]]);
+  assert.deepStrictEqual(health.healthAlerts(new Map(), { id: 'x', name: 'pi' }, h), [], 'the full read-only drive never alerts');
+});
+
+test('runScript: a hung check settles at the timeout and takes its children with it', async () => {
+  const { execFileSync } = require('child_process');
+  const count = () => { try { return execFileSync('pgrep', ['-f', 'sleep 4321'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean).length; } catch (_) { return 0; } };
+  const started = Date.now();
+  // The background sleep keeps the pipes open, like a df stuck on a dead NFS mount.
+  const r = await health.runScript('sh', ['-c', 'sleep 4321 & sleep 4321'], { timeoutMs: 400 });
+  assert.strictEqual(r.timedOut, true);
+  assert.ok(Date.now() - started < 3000, 'settled promptly');
+  await new Promise(res => setTimeout(res, 200));
+  assert.strictEqual(count(), 0, 'no leftover processes');
+});

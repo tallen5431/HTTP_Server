@@ -64,6 +64,9 @@ function updateNotificationSettings(file, input) {
 }
 
 // What the notifier should use: the Settings value, else the environment.
+// The ntfy URL and token are a pair: a topic URL set on the Settings page
+// never borrows the env file's token, which belongs to the env file's server
+// (it would fail there, or leak the token to another server).
 function effectiveNotificationConfig(settings, env = process.env) {
   const config = {};
   const sources = {};
@@ -71,7 +74,7 @@ function effectiveNotificationConfig(settings, env = process.env) {
     if (settings.notifications[key]) {
       config[key] = settings.notifications[key];
       sources[key] = 'settings';
-    } else if (env[envName]) {
+    } else if (env[envName] && !(key === 'ntfyToken' && sources.ntfyUrl === 'settings')) {
       config[key] = env[envName];
       sources[key] = 'env';
     } else {

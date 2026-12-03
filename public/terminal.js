@@ -71,27 +71,44 @@ function writePref(key, value) {
   } catch (_) { /* storage unavailable */ }
 }
 
-// Login name and keep-session per device live on the manager (so every browser
-// and the background health checks share them), with this browser's copy as a
-// fallback. Earlier versions kept them only here; loadDevices() moves those up.
+// Login name and keep-session per device live on the manager, so every
+// browser and the background health checks share them. Earlier versions kept
+// them in this browser; loadDevices() moves those up once (migrateLocalLogins).
 let deviceSettingsById = {};
 const pendingSettingSaves = new Map(); // deviceId -> timer
 
-function localSshUser(deviceId) {
-  try { return localStorage.getItem(`sshUser:${deviceId}`) || ''; } catch (_) { return ''; }
-}
-
 function savedSshUser(deviceId) {
-  const server = deviceSettingsById[deviceId];
-  return server && server.user !== undefined ? server.user : localSshUser(deviceId);
+  return (deviceSettingsById[deviceId] || {}).user || '';
 }
 
 function savedPersist(deviceId) {
-  const server = deviceSettingsById[deviceId];
-  return server ? server.persist === true : readPref(`sshPersist:${deviceId}`, false) === true;
+  return (deviceSettingsById[deviceId] || {}).persist === true;
 }
 
-async function sendDeviceSettings(deviceId, user, persist) {
+// One time per browser: hand the manager any login names saved here by the
+// old version, then forget them, so a name cleared elsewhere can't come back.
+function migrateLocalLogins(devices) {
+  if (readPref('deviceSettingsMigrated', false)) return;
+  for (const device of devices) {
+    let user = '';
+    try { user = localStorage.getItem(`sshUser:${device.id}`) || ''; } catch (_) { /* unavailable */ }
+    const persist = readPref(`sshPersist:${device.id}`, false) === true;
+    if (user && !deviceSettingsById[device.id]) {
+      deviceSettingsById[device.id] = { user, persist };
+      sendDeviceSettings(device.id, user, persist, { quiet: true }).then((ok) => {
+        if (!ok) delete deviceSettingsById[device.id]; // e.g. a name the manager rejects
+      });
+    }
+  }
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('sshUser:') || key.startsWith('sshPersist:')) localStorage.removeItem(key);
+    }
+  } catch (_) { /* unavailable */ }
+  writePref('deviceSettingsMigrated', true);
+}
+
+async function sendDeviceSettings(deviceId, user, persist, { quiet = false } = {}) {
   try {
     const res = await api(`/api/remote-hosts/${encodeURIComponent(deviceId)}/settings`, {
       method: 'PUT',
@@ -103,19 +120,14 @@ async function sendDeviceSettings(deviceId, user, persist) {
     deviceSettingsById[deviceId] = { user: body.settings.user || '', persist: body.settings.persist === true };
     return true;
   } catch (err) {
-    if (err.message !== 'Unauthorized') showToast(`Couldn't save settings: ${err.message}`, 'error');
+    if (!quiet && err.message !== 'Unauthorized') showToast(`Couldn't save settings: ${err.message}`, 'error');
     return false;
   }
 }
 
-// Saves locally right away and to the manager after a short pause in typing
-// (or at once with `now`, e.g. when connecting).
+// Saves to the manager after a short pause in typing (or at once with `now`,
+// e.g. when connecting); the row shows the new value meanwhile.
 function saveDeviceSettings(deviceId, user, persist, { now = false, onSaved } = {}) {
-  try {
-    if (user) localStorage.setItem(`sshUser:${deviceId}`, user);
-    else localStorage.removeItem(`sshUser:${deviceId}`);
-  } catch (_) { /* storage unavailable */ }
-  writePref(`sshPersist:${deviceId}`, persist ? true : null);
   deviceSettingsById[deviceId] = { user, persist };
   clearTimeout(pendingSettingSaves.get(deviceId));
   const send = () => {
@@ -208,13 +220,7 @@ async function loadDevices(fresh) {
     list.appendChild(empty);
     return;
   }
-  // Move login names this browser saved before they lived on the manager.
-  for (const device of currentDevices) {
-    const local = localSshUser(device.id);
-    if (local && !deviceSettingsById[device.id]) {
-      saveDeviceSettings(device.id, local, readPref(`sshPersist:${device.id}`, false) === true, { now: true });
-    }
-  }
+  migrateLocalLogins(currentDevices);
   currentDevices.forEach(device => list.appendChild(renderDeviceRow(device, { freshHealth: fresh })));
 }
 
@@ -966,10 +972,15 @@ function onTerminalTouchStart(e) {
     gesture.dragging = false;
     return;
   }
-  const t = e.touches[0];
+  seedDrag(e.touches[0], e.timeStamp);
+}
+
+// Start a one-finger drag from this touch (also after a pinch's second
+// finger lifts, so the drag doesn't use the other finger's old position).
+function seedDrag(t, time) {
   gesture.lastY = t.clientY;
   gesture.lastX = t.clientX;
-  gesture.samples = [{ y: t.clientY, time: e.timeStamp }];
+  gesture.samples = [{ y: t.clientY, time }];
   gesture.dragging = false;
 }
 
@@ -984,7 +995,7 @@ function onTerminalTouchMove(e) {
     if (size !== terminalState.term.options.fontSize) setFontSize(size);
     return;
   }
-  if (e.touches.length !== 1) return;
+  if (e.touches.length !== 1 || !gesture.samples.length) return;
   const t = e.touches[0];
   const dy = gesture.lastY - t.clientY; // finger up = content moves up = later lines
   if (!gesture.dragging && Math.abs(t.clientY - gesture.samples[0].y) < 6) return; // still a tap
@@ -999,6 +1010,11 @@ function onTerminalTouchMove(e) {
 function onTerminalTouchEnd(e) {
   if (!terminalState) return;
   e.stopPropagation();
+  if (gesture.pinch && e.touches.length === 1) {
+    gesture.pinch = null;
+    seedDrag(e.touches[0], e.timeStamp);
+    return;
+  }
   if (e.touches.length < 2) gesture.pinch = null;
   if (!gesture.dragging || e.touches.length) return;
   gesture.dragging = false;

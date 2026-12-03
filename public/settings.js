@@ -21,8 +21,12 @@ function ntfyParts(url) {
 function updateSubscribeLink() {
   const link = document.getElementById('ntfySubscribe');
   const input = document.getElementById('ntfyUrl');
-  const parts = ntfyParts(input.value.trim() || input.placeholder);
-  link.classList.toggle('hidden', !parts || !input.value.trim() && !settingsData?.notifications.ntfyUrl);
+  // An empty field means "the env file's topic" only when there is one; the
+  // placeholder example is never a real topic.
+  const fromEnv = settingsData && settingsData.notifications.sources.ntfyUrl === 'env';
+  const url = input.value.trim() || (fromEnv ? settingsData.notifications.ntfyUrl : '');
+  const parts = url ? ntfyParts(url) : null;
+  link.classList.toggle('hidden', !parts);
   if (parts) link.href = `ntfy://${parts.host}/${parts.topic}`;
 }
 

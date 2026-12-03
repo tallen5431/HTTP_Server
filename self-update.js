@@ -41,24 +41,76 @@ function run(cmd, args, { cwd, timeout = 60000, env } = {}) {
 }
 
 // npm next to the running node first: under systemd PATH may not include it.
-function npmCommand() {
-  const local = path.join(path.dirname(process.execPath), 'npm');
-  return fs.existsSync(local) ? local : 'npm';
+// npm that belongs to the running node, run *by* that node: the `npm` script
+// starts with `#!/usr/bin/env node`, which fails under systemd when node isn't
+// on the default PATH (nvm, /opt/node...). Falls back to `npm` with this node's
+// directory first on PATH.
+function npmInvocation(args) {
+  const nodeDir = path.dirname(process.execPath);
+  const env = { PATH: `${nodeDir}${path.delimiter}${process.env.PATH || ''}` };
+  const cli = [
+    path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  ].find(f => fs.existsSync(f));
+  return cli
+    ? { cmd: process.execPath, args: [cli, ...args], env }
+    : { cmd: 'npm', args, env };
+}
+
+function runNpm(args, { cwd, timeout }) {
+  const { cmd, args: fullArgs, env } = npmInvocation(args);
+  return run(cmd, fullArgs, { cwd, timeout, env });
+}
+
+// node_modules is moved aside before reinstalling, so a failed update can put
+// the old one back as it was (no second install that could fail too).
+const MODULES = 'node_modules';
+const MODULES_BACKUP = 'node_modules.before-update';
+
+function moveAsideModules(cwd) {
+  const dir = path.join(cwd, MODULES);
+  const backup = path.join(cwd, MODULES_BACKUP);
+  fs.rmSync(backup, { recursive: true, force: true }); // left over from an interrupted update
+  if (!fs.existsSync(dir)) return false;
+  fs.renameSync(dir, backup);
+  return true;
+}
+
+function restoreModules(cwd) {
+  const backup = path.join(cwd, MODULES_BACKUP);
+  fs.rmSync(path.join(cwd, MODULES), { recursive: true, force: true });
+  fs.renameSync(backup, path.join(cwd, MODULES));
+}
+
+function discardModulesBackup(cwd) {
+  // In the background: deleting thousands of files shouldn't hold up the restart.
+  fs.promises.rm(path.join(cwd, MODULES_BACKUP), { recursive: true, force: true }).catch(() => {});
 }
 
 function createUpdater({
   cwd,
   git = (args, opts) => run('git', args, { cwd, ...opts }),
   // --omit=dev: the browser library the tests use has no business on a server.
-  installDeps = () => run(npmCommand(), ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd, timeout: 10 * 60 * 1000 }),
+  installDeps = () => runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd, timeout: 10 * 60 * 1000 }),
   // Loads server.js without starting it (it only listens when run directly).
   smokeTest = () => run(process.execPath, ['-e', "require('./server.js')"], { cwd, timeout: 30000 }),
   log = () => {}
 } = {}) {
   const tryGit = (args, opts) => git(args, opts).catch(() => null);
 
+  // One git operation sequence at a time: a status check from another request
+  // must never run during an update (git's index.lock would make the update's
+  // merge or rollback fail).
+  let queue = Promise.resolve();
+  const exclusive = (fn) => {
+    const result = queue.then(fn, fn);
+    queue = result.catch(() => {});
+    return result;
+  };
+
   async function localChanges() {
-    const out = await git(['status', '--porcelain', '--untracked-files=no']);
+    // --no-optional-locks: a read-only look shouldn't take the index lock.
+    const out = await git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no']);
     return out ? out.split('\n').map(l => l.slice(3).trim()).filter(Boolean) : [];
   }
 
@@ -72,7 +124,10 @@ function createUpdater({
   // What's running, what's available, and whether an update can go ahead.
   // `fetch` contacts the remote (slow, needs the network); otherwise this
   // reports from what the last fetch saw.
-  async function status({ fetch = false, branch: wantBranch = null } = {}) {
+  function status(opts) { return exclusive(() => statusUnlocked(opts)); }
+  function apply(opts) { return exclusive(() => applyUnlocked(opts)); }
+
+  async function statusUnlocked({ fetch = false, branch: wantBranch = null } = {}) {
     if (!(await tryGit(['rev-parse', '--is-inside-work-tree']))) {
       return { isGit: false, canUpdate: false, reason: "This copy isn't a git checkout (downloaded as a ZIP?), so it can't update itself." };
     }
@@ -86,7 +141,9 @@ function createUpdater({
     const target = wantBranch || branch;
     if (fetch) {
       try {
-        await git(['fetch', '--quiet', 'origin', target], { timeout: 60000 });
+        // An explicit refspec, so origin/<target> is updated even in a
+        // single-branch or shallow clone that wouldn't track it otherwise.
+        await git(['fetch', '--quiet', 'origin', `+refs/heads/${target}:refs/remotes/origin/${target}`], { timeout: 60000 });
         info.checkedAt = new Date().toISOString();
       } catch (err) {
         info.fetchError = `Couldn't reach the git remote: ${err.message}`;
@@ -96,7 +153,10 @@ function createUpdater({
     info.target = target;
     info.remote = await commitInfo(upstream);
     if (!info.remote) {
-      return { ...info, canUpdate: false, reason: info.fetchError || `There's no ${upstream} to update from (try Check now).` };
+      return {
+        ...info, canUpdate: false,
+        reason: info.fetchError || (fetch ? `The git remote has no branch "${target}".` : `There's no ${upstream} to update from yet; tap Check now.`)
+      };
     }
 
     const counts = await git(['rev-list', '--left-right', '--count', `HEAD...${upstream}`]);
@@ -126,8 +186,8 @@ function createUpdater({
 
   // Fast-forward to the remote (optionally switching branch), reinstall
   // packages if they changed, check the new code loads; roll back otherwise.
-  async function apply({ branch: wantBranch = null } = {}) {
-    const st = await status({ fetch: true, branch: wantBranch });
+  async function applyUnlocked({ branch: wantBranch = null } = {}) {
+    const st = await statusUnlocked({ fetch: true, branch: wantBranch });
     if (!st.canUpdate) throw new Error(st.reason);
     const from = st.current.commit;
     const fromBranch = st.branch;
@@ -141,7 +201,14 @@ function createUpdater({
       log(`[update] Switching from ${fromBranch} to ${st.target}`);
       const hasLocal = await tryGit(['rev-parse', '--verify', '--quiet', `refs/heads/${st.target}`]);
       if (hasLocal) await git(['checkout', '--quiet', st.target]);
-      else await git(['checkout', '--quiet', '-b', st.target, '--track', upstream]);
+      else {
+        // Not `--track`: in a single-branch clone git doesn't count
+        // origin/<target> as a tracking branch and refuses. Record the
+        // upstream directly so a plain `git pull` works afterwards too.
+        await git(['checkout', '--quiet', '-b', st.target, upstream]);
+        await git(['config', `branch.${st.target}.remote`, 'origin']);
+        await git(['config', `branch.${st.target}.merge`, `refs/heads/${st.target}`]);
+      }
     }
     log(`[update] Fast-forwarding to ${upstream}`);
     try {
@@ -156,23 +223,41 @@ function createUpdater({
     const changed = (await git(['diff', '--name-only', from, to])).split('\n');
     const depsChanged = changed.includes('package.json') || changed.includes(LOCKFILE);
 
+    let modulesMoved = false;
     const rollback = async (why) => {
       log(`[update] ${why}; going back to ${from.slice(0, 7)}`);
-      if (st.switching) await git(['checkout', '--quiet', fromBranch]);
-      else await git(['reset', '--hard', '--quiet', from]); // clean tree checked above
-      if (depsChanged) await installDeps().catch(() => {});
+      const problems = [];
+      try {
+        if (st.switching) await git(['checkout', '--quiet', '--force', fromBranch]);
+        else await git(['reset', '--hard', '--quiet', from]); // clean tree checked above
+      } catch (err) {
+        problems.push(`putting the code back failed (${err.message}); run "git reset --hard ${from.slice(0, 7)}" in ${cwd}`);
+      }
+      if (modulesMoved) {
+        try { restoreModules(cwd); } catch (err) {
+          problems.push(`putting the packages back failed (${err.message}); run "npm ci --omit=dev" in ${cwd}`);
+        }
+      }
+      return problems;
     };
 
     try {
       if (depsChanged) {
         log('[update] Packages changed; running npm ci');
+        modulesMoved = moveAsideModules(cwd);
         await installDeps();
       }
       await smokeTest();
     } catch (err) {
-      await rollback(`The new version failed to ${depsChanged ? 'install or ' : ''}load (${err.message})`);
+      const problems = await rollback(`The new version failed to ${depsChanged ? 'install or ' : ''}load (${err.message})`);
+      if (problems.length) {
+        // Say so plainly: the checkout may not start as it is.
+        throw new Error(`Update failed (${err.message}), and undoing it didn't fully work: ${problems.join('; ')}. ` +
+          'Fix that before restarting the manager.');
+      }
       throw new Error(`Update failed and was undone: ${err.message}`);
     }
+    if (modulesMoved) discardModulesBackup(cwd);
     log(`[update] Updated ${from.slice(0, 7)} -> ${to.slice(0, 7)}`);
     return { from, to, branch: st.target, depsInstalled: depsChanged };
   }

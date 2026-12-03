@@ -26,8 +26,11 @@ const HEALTH_SCRIPT = [
   'echo "cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null)"',
   "[ -r /proc/meminfo ] && awk '/^MemTotal:/{print \"memtotal=\"$2} /^MemAvailable:/{print \"memavail=\"$2}' /proc/meminfo",
   // Real filesystems only; plain `df /` where -x isn't supported (busybox).
-  '{ df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null || df -P -k / 2>/dev/null; }' +
-    " | awk 'NR>1 {print \"disk=\"$6\"|\"$2\"|\"$4\"|\"$5}'",
+  // The variant is chosen up front: GNU df exits 1 when one mount can't be
+  // read but still lists the rest, so `a || b` would list '/' twice. Mount
+  // points can contain spaces: everything from field 6 on is the mount.
+  'if df -P -k -x tmpfs / >/dev/null 2>&1; then DF="df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs"; else DF="df -P -k /"; fi',
+  "$DF 2>/dev/null | awk 'NR>1 {m=$6; for (i=7; i<=NF; i++) m=m\" \"$i; print \"disk=\"m\"|\"$2\"|\"$4\"|\"$5}'",
   // Read-only mounts are often full by design (images, bind mounts): never alert on them.
   "[ -r /proc/mounts ] && awk '$4 ~ /(^|,)ro(,|$)/ {print \"ro=\"$2}' /proc/mounts",
   't=0; for z in /sys/class/thermal/thermal_zone*/temp; do [ -r "$z" ] || continue; v=$(cat "$z" 2>/dev/null); ' +
@@ -61,12 +64,18 @@ function parseHealth(text) {
       case 'memtotal': h.memTotalKb = num(value); break;
       case 'memavail': h.memAvailKb = num(value); break;
       case 'disk': {
-        const [mount, size, avail, pct] = value.split('|');
+        // The mount comes first and may contain '|'; the numbers are the last three.
+        const parts = value.split('|');
+        const [size, avail, pct] = parts.slice(-3);
+        const mount = parts.slice(0, -3).join('|');
         const usePct = num(String(pct).replace('%', ''));
-        if (mount && usePct !== null) h.disks.push({ mount, sizeKb: num(size), availKb: num(avail), usePct });
+        if (mount && usePct !== null && !h.disks.some(d => d.mount === mount)) {
+          h.disks.push({ mount, sizeKb: num(size), availKb: num(avail), usePct });
+        }
         break;
       }
-      case 'ro': (h.readOnly = h.readOnly || []).push(value); break;
+      // /proc/mounts escapes spaces etc. as octal (\040); df prints them plainly.
+      case 'ro': (h.readOnly = h.readOnly || []).push(value.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)))); break;
       case 'temp': h.tempC = num(value) === null ? null : Math.round(num(value) / 100) / 10; break;
       case 'reboot': h.rebootRequired = value === '1'; break;
       case 'updates': {
@@ -116,17 +125,35 @@ function healthSshArgs(device, user) {
   return args;
 }
 
-function runScript(cmd, args) {
+// Runs the script and always settles within HEALTH_TIMEOUT_MS. The child gets
+// its own process group so a hung `df` (dead NFS mount) dies with it, and the
+// timeout resolves directly: waiting for 'close' could wait forever if a
+// grandchild kept the pipes open.
+function runScript(cmd, args, { timeoutMs = HEALTH_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
-    let timedOut = false;
-    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, HEALTH_TIMEOUT_MS);
-    child.stdout.on('data', (d) => { stdout += d; if (stdout.length > 256 * 1024) child.kill('SIGKILL'); });
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const killAll = () => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (_) { try { child.kill('SIGKILL'); } catch (__) { /* gone */ } }
+    };
+    const timer = setTimeout(() => {
+      killAll();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish({ code: -1, stdout, stderr, timedOut: true });
+    }, timeoutMs);
+    child.stdout.on('data', (d) => { stdout += d; if (stdout.length > 256 * 1024) killAll(); });
     child.stderr.on('data', (d) => { stderr += d; if (stderr.length > 64 * 1024) stderr = stderr.slice(-8192); });
-    child.on('error', (err) => { clearTimeout(timer); resolve({ code: -1, stdout, stderr: err.message, timedOut }); });
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr, timedOut }); });
+    child.on('error', (err) => finish({ code: -1, stdout, stderr: err.message, timedOut: false }));
+    child.on('close', (code) => finish({ code, stdout, stderr, timedOut: false }));
     child.stdin.on('error', () => {});
     child.stdin.end(HEALTH_SCRIPT);
   });
@@ -221,6 +248,7 @@ module.exports = {
   explainSshFailure,
   healthSshArgs,
   checkDeviceHealth,
+  runScript,
   healthAlerts,
   DISK_ALERT_PCT,
   DISK_CLEAR_PCT,

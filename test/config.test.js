@@ -130,3 +130,30 @@ test('pin and note: saved, validated, shown in status, kept through rediscovery'
   mergeExistingProgramOverrides(fresh, { pinned: true, note: 'keep me', healthPath: '/health' });
   assert.deepStrictEqual([fresh.pinned, fresh.note, fresh.healthPath], [true, 'keep me', '/health']);
 });
+
+test('saving keeps config.json permissions; a rejected edit changes nothing', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manager-config-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const app = makeProject(dir, 'app');
+  app.env = { SECRET: 'x' };
+  const file = path.join(dir, 'config.json');
+  fs.writeFileSync(file, JSON.stringify({ programs: [app] }));
+  fs.chmodSync(file, 0o600);
+  const manager = await startManager(dir);
+  t.after(manager.stop);
+
+  await manager.api('PUT', '/api/programs/app', { pinned: true });
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600, 'owner-only stays owner-only');
+  fs.chmodSync(file, 0o644);
+  await manager.api('PUT', '/api/programs/app', { pinned: false });
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o644, 'and a readable file stays readable');
+
+  const rejected = await manager.api('PUT', '/api/programs/app', { name: 'Renamed', env: {}, healthPath: 'no-slash' });
+  assert.strictEqual(rejected.success, false);
+  const cfg = await manager.api('GET', '/api/config');
+  assert.strictEqual(cfg.programs[0].name, 'app', 'nothing from the rejected edit is visible');
+  assert.deepStrictEqual(cfg.programs[0].env, { SECRET: 'x' });
+  await manager.api('PUT', '/api/programs/app', { note: 'unrelated' });
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8')).programs[0];
+  assert.deepStrictEqual([saved.name, saved.env, saved.note], ['app', { SECRET: 'x' }, 'unrelated'], 'nor saved later');
+});

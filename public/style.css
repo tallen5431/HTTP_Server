@@ -2652,8 +2652,40 @@ html.terminal-open body {
   }
 }
 
-.search-bar {
-  max-width: 540px;
+/* Search box + its clear button wrap as one piece next to the sort menu. */
+.search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.search-field .search-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.sort-select {
+  flex: 0 1 auto;
+}
+
+/* Room for the sort menu on wider screens; tablets and phones keep the
+   full-width search bar from the 768px layout. */
+@media (min-width: 769px) {
+  .search-bar {
+    max-width: 540px;
+  }
+}
+
+@media (max-width: 640px) {
+  .search-bar {
+    flex-wrap: wrap;
+  }
+
+  .sort-select {
+    flex: 1 1 120px;
+  }
 }
 
 /* ---------------------------------------------------------------------------

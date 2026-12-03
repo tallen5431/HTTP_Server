@@ -252,16 +252,27 @@ function loadConfig() {
 // over the old one (atomic on the same filesystem). Follows a symlinked config
 // to its real file so the link itself is kept.
 function writeConfigFile(config) {
-  const target = fs.existsSync(CONFIG_FILE) ? fs.realpathSync(CONFIG_FILE) : path.resolve(CONFIG_FILE);
+  const exists = fs.existsSync(CONFIG_FILE);
+  const target = exists ? fs.realpathSync(CONFIG_FILE) : path.resolve(CONFIG_FILE);
   const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.tmp`);
-  const fd = fs.openSync(tmp, 'w');
+  // Keep the file's permissions (someone may have made it owner-only: it holds
+  // each program's env); a new file starts owner-only.
+  let mode = 0o600;
+  if (exists) { try { mode = fs.statSync(target).mode & 0o7777; } catch (_) { /* keep 0600 */ } }
+  let fd = null;
   try {
+    fd = fs.openSync(tmp, 'w', mode);
+    fs.fchmodSync(fd, mode); // openSync's mode is filtered by the umask
     fs.writeSync(fd, JSON.stringify(config, null, 2));
     fs.fsyncSync(fd);
-  } finally {
     fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) { /* already closed */ } }
+    try { fs.unlinkSync(tmp); } catch (_) { /* never created */ }
+    throw err;
   }
-  fs.renameSync(tmp, target);
 }
 
 // The newest config.json.backup.* that parses and validates, for starting up
@@ -1586,7 +1597,10 @@ function validateBackup(bundle) {
 }
 
 // Body: a backup file's JSON. Saves the current state to backups/ first.
-app.post('/api/backup/restore', requireApiToken, (req, res) => {
+app.post('/api/backup/restore', requireApiToken, async (req, res) => {
+  if (updateInProgress || managerShuttingDown) {
+    return res.status(409).json({ success: false, error: 'The manager is updating or restarting; try again in a minute.' });
+  }
   let clean;
   try {
     clean = validateBackup(req.body);
@@ -1594,6 +1608,18 @@ app.post('/api/backup/restore', requireApiToken, (req, res) => {
     return res.status(400).json({ success: false, error: err.message });
   }
   try {
+    // Programs the restored list doesn't have would keep running out of
+    // sight (and keep their ports): stop them first.
+    const keep = new Set(clean.config.programs.map(p => p.id));
+    for (const [id, proc] of [...processes.entries()]) {
+      if (keep.has(id)) continue;
+      resetCrashTracking(id);
+      if (proc.isRunning) {
+        appendProgramLog(id, '[system] Stopped: not in the restored backup');
+        await stopProgramAndWait(id);
+      }
+    }
+
     const { writeJsonFile } = require('./remote-hosts/json-file');
     const safety = path.join(BACKUP_DIR, `before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
     writeJsonFile(safety, buildBackup());
@@ -1694,6 +1720,11 @@ function parseListeningPortFromLog(line) {
 // "gave up", and drop a restart that was still waiting.
 function startProgram(programId, config, { auto = false } = {}) {
   const program = getProgramConfig(programId, config);
+  if (managerShuttingDown) {
+    const err = new Error('The manager is shutting down');
+    err.code = 'ESHUTDOWN';
+    throw err;
+  }
   if (!auto) resetCrashTracking(programId);
   const existingProcess = processes.get(programId);
 
@@ -1701,7 +1732,9 @@ function startProgram(programId, config, { auto = false } = {}) {
   if (existingProcess && !existingProcess.isRunning) {
     processes.delete(programId);
   } else if (existingProcess && existingProcess.isRunning) {
-    throw new Error('Program is already running');
+    const err = new Error('Program is already running');
+    err.code = 'EALREADY';
+    throw err;
   }
 
   const startScript = path.join(program.path, 'Start.sh');
@@ -1964,9 +1997,12 @@ async function assertPortFree(programId, config) {
 // startProgram plus the port check. Every start goes through here except the
 // raw call inside it; a program that's already running gets startProgram's
 // own "already running" error rather than a port complaint about itself.
-async function startProgramChecked(programId, config, options) {
+// `options.shouldAbort` (crash restarts) is checked after the awaits, right
+// before launching; when it says stop, nothing starts and null comes back.
+async function startProgramChecked(programId, config, options = {}) {
   const current = processes.get(programId);
   if (!(current && current.isRunning)) await assertPortFree(programId, config);
+  if (options.shouldAbort && options.shouldAbort()) return null;
   return startProgram(programId, config, options);
 }
 
@@ -1975,14 +2011,20 @@ async function startProgramChecked(programId, config, options) {
 // ---------------------------------------------------------------------------
 function resetCrashTracking(programId) {
   const pending = pendingRestarts.get(programId);
-  if (pending) clearTimeout(pending.timer);
+  if (pending) {
+    clearTimeout(pending.timer);
+    pending.cancelled = true; // a restart already under way checks this before launching
+  }
   pendingRestarts.delete(programId);
   crashHistory.delete(programId);
   restartGaveUp.delete(programId);
 }
 
 function cancelAllPendingRestarts() {
-  for (const pending of pendingRestarts.values()) clearTimeout(pending.timer);
+  for (const pending of pendingRestarts.values()) {
+    clearTimeout(pending.timer);
+    pending.cancelled = true;
+  }
   pendingRestarts.clear();
 }
 
@@ -1992,7 +2034,7 @@ function restartStatus(programId) {
   if (pending) {
     return {
       pending: true,
-      inMs: Math.max(0, pending.at - Date.now()),
+      inMs: pending.inFlight ? 0 : Math.max(0, pending.at - Date.now()),
       attempt: pending.attempt,
       maxAttempts: pending.maxAttempts
     };
@@ -2047,29 +2089,42 @@ function handleCrash(programId, desc) {
     tags: ['warning']
   });
 
-  const timer = setTimeout(async () => {
-    pendingRestarts.delete(programId);
-    if (managerShuttingDown) return;
-    const current = processes.get(programId);
-    if (current && current.isRunning) return; // someone started it meanwhile
-    let config;
-    try { config = loadConfig(); } catch (_) { config = cachedConfig; }
-    const stillWanted = config && config.programs.find(p => p.id === programId && p.restartOnCrash);
-    if (!stillWanted) return; // deleted, or the switch was turned off
+  // The entry stays in pendingRestarts until the attempt has finished, so a
+  // Stop, a manual Start or a shutdown arriving mid-start can cancel it.
+  const entry = {
+    timer: null, at: Date.now() + plan.delayMs, attempt: plan.attempt, maxAttempts: plan.maxAttempts,
+    inFlight: false, cancelled: false
+  };
+  const shouldAbort = () => entry.cancelled || managerShuttingDown;
+  entry.timer = setTimeout(async () => {
+    entry.inFlight = true;
     try {
-      await startProgramWhenPortFree(programId, config, { auto: true });
-      appendProgramLog(programId, `[system] Restarted automatically (attempt ${plan.attempt})`);
-    } catch (err) {
-      // Couldn't even launch (Start.sh gone, ...): counts as another crash.
-      appendProgramLog(programId, `[system] Automatic restart failed: ${err.message}`);
-      handleCrash(programId, `a failed start (${err.message})`);
+      if (shouldAbort()) return;
+      const current = processes.get(programId);
+      if (current && current.isRunning) return; // someone started it meanwhile
+      let config;
+      try { config = loadConfig(); } catch (_) { config = cachedConfig; }
+      const stillWanted = config && config.programs.find(p => p.id === programId && p.restartOnCrash);
+      if (!stillWanted) return; // deleted, or the switch was turned off
+      try {
+        const started = await startProgramWhenPortFree(programId, config, { auto: true, shouldAbort });
+        if (started) appendProgramLog(programId, `[system] Restarted automatically (attempt ${plan.attempt})`);
+      } catch (err) {
+        // Started by hand meanwhile, cancelled, or the manager is going down:
+        // nothing went wrong with the program itself.
+        if (shouldAbort() || err.code === 'EALREADY' || err.code === 'ESHUTDOWN') return;
+        // Couldn't even launch (Start.sh gone, port taken...): counts as another crash.
+        appendProgramLog(programId, `[system] Automatic restart failed: ${err.message}`);
+        if (pendingRestarts.get(programId) === entry) pendingRestarts.delete(programId);
+        handleCrash(programId, `a failed start (${err.message})`);
+      }
+    } finally {
+      if (pendingRestarts.get(programId) === entry) pendingRestarts.delete(programId);
+      broadcastStatus();
     }
-    broadcastStatus();
   }, plan.delayMs);
-  if (timer.unref) timer.unref();
-  pendingRestarts.set(programId, {
-    timer, at: Date.now() + plan.delayMs, attempt: plan.attempt, maxAttempts: plan.maxAttempts
-  });
+  if (entry.timer.unref) entry.timer.unref();
+  pendingRestarts.set(programId, entry);
 }
 
 // Launch all programs marked with autostart: true
@@ -2082,6 +2137,7 @@ async function launchAutostart(config) {
   console.log(`\n📦 Autostarting ${autostartPrograms.length} program(s)...`);
   const failed = [];
   for (const program of autostartPrograms) {
+    if (managerShuttingDown) break;
     try {
       const result = await startProgramChecked(program.id, config);
       console.log(`  ✓ ${program.name} (${program.id}) started [PID ${result.pid}]`);
@@ -2806,8 +2862,30 @@ function systemdUnitName() {
 
 // Will the manager come back after it exits? Under systemd that depends on the
 // unit's Restart= setting; outside systemd it starts its own replacement.
+// Something else restarts the manager when it exits (pm2, Docker, or
+// MANAGER_SUPERVISED=1 for anything we can't detect).
+function externallySupervised() {
+  return process.env.pm_id !== undefined || process.env.MANAGER_SUPERVISED === '1' || fs.existsSync('/.dockerenv');
+}
+
+// Started by hand in a terminal (./start-manager.sh): a replacement process
+// would detach from that terminal (Ctrl-C would no longer stop it).
+function startedFromTerminal() {
+  return Boolean(process.stdin.isTTY || process.stdout.isTTY);
+}
+
 async function managerRestartInfo() {
-  if (!process.env.INVOCATION_ID) return { managedBy: 'self', canRestart: true };
+  if (!process.env.INVOCATION_ID) {
+    if (externallySupervised()) return { managedBy: 'supervisor', canRestart: true };
+    if (startedFromTerminal()) {
+      return {
+        managedBy: 'terminal', canRestart: false, manualRestart: true,
+        warning: "The manager was started from a terminal, so it can't restart itself without leaving that terminal. " +
+          'Restart it there (Ctrl+C, then ./start-manager.sh), or install it as a service with ./install-service.sh.'
+      };
+    }
+    return { managedBy: 'self', canRestart: true };
+  }
   const unit = systemdUnitName();
   if (!unit) return { managedBy: 'systemd', canRestart: true, warning: "Couldn't tell which systemd unit runs the manager." };
   try {
@@ -2827,24 +2905,44 @@ async function managerRestartInfo() {
   }
 }
 
-function restartManagerProcess(reason) {
-  console.log(`[manager] Restarting (${reason})`);
-  // Signal every child process group before exiting so they aren't orphaned.
-  // Orphans keep holding their ports and can no longer be managed; the SIGINT
-  // shutdown path does the same. Programs marked autostart come back on relaunch.
-  managerShuttingDown = true;
-  cancelAllPendingRestarts();
-  for (const [id, proc] of processes.entries()) {
-    if (proc.isRunning) {
+// Stop every program and wait (up to timeoutMs) for them to really exit,
+// then SIGKILL what's left. Exiting sooner would leave a slow-to-stop program
+// holding its port, and the next manager would refuse to autostart it.
+function stopAllProgramsAndWait(timeoutMs = 10000) {
+  const running = [...processes.entries()].filter(([, proc]) => proc.isRunning);
+  return new Promise((resolve) => {
+    if (!running.length) return resolve();
+    let left = running.length;
+    const done = () => { if (--left === 0) { clearTimeout(timer); resolve(); } };
+    const timer = setTimeout(() => {
+      for (const [id, proc] of running) {
+        if (proc.isRunning) {
+          console.log(`[manager] ${id} didn't stop in time; killing it`);
+          signalProcessTree(proc, 'SIGKILL');
+        }
+      }
+      setTimeout(resolve, 300);
+    }, timeoutMs);
+    for (const [id, proc] of running) {
       console.log(`[manager] Stopping ${id} before restart...`);
+      proc.stoppedByUser = true;
+      proc.once('exit', done);
       signalProcessTree(proc, 'SIGTERM');
     }
-  }
+  });
+}
 
-  // Give the HTTP response and the SIGTERMs a moment to land, then exit.
-  setTimeout(() => {
-    if (process.env.INVOCATION_ID) {
-      console.log('[manager] Exiting for systemd to restart');
+function restartManagerProcess(reason) {
+  console.log(`[manager] Restarting (${reason})`);
+  // Programs marked autostart come back on relaunch.
+  managerShuttingDown = true;
+  cancelAllPendingRestarts();
+
+  // Let the HTTP response go out, and the programs exit, then go.
+  const flushed = new Promise(r => setTimeout(r, 1200));
+  Promise.all([flushed, stopAllProgramsAndWait()]).then(() => {
+    if (process.env.INVOCATION_ID || externallySupervised()) {
+      console.log('[manager] Exiting to be restarted by the supervisor');
       process.exit(RESTART_EXIT_CODE);
     }
     // Not a service (e.g. ./start-manager.sh): start a replacement that waits
@@ -2855,10 +2953,13 @@ function restartManagerProcess(reason) {
     });
     replacement.unref();
     process.exit(0);
-  }, 1200);
+  });
 }
 
 app.post('/api/restart-manager', requireApiToken, async (req, res) => {
+  if (updateInProgress) {
+    return res.status(409).json({ success: false, error: 'An update is running; the manager restarts by itself when it finishes.' });
+  }
   const restart = await managerRestartInfo();
   if (!restart.canRestart) return res.status(409).json({ success: false, error: restart.warning });
   res.json({ success: true, message: 'HTTP Server Manager restarting…' });
@@ -2875,7 +2976,7 @@ let lastNotifiedRemote = null;
 async function managerVersion({ fetch = false, branch = null } = {}) {
   const [st, restart] = await Promise.all([updater.status({ fetch, branch }), managerRestartInfo()]);
   const out = { ...st, restart, defaultBranch: DEFAULT_BRANCH, updateInProgress };
-  if (st.canUpdate && !restart.canRestart) return { ...out, canUpdate: false, reason: restart.warning };
+  if (st.canUpdate && !restart.canRestart && !restart.manualRestart) return { ...out, canUpdate: false, reason: restart.warning };
   return out;
 }
 
@@ -2897,11 +2998,22 @@ app.post('/api/manager/update', requireApiToken, async (req, res) => {
     return res.status(400).json({ success: false, error: `Only switching to ${DEFAULT_BRANCH} is supported.` });
   }
   if (updateInProgress) return res.status(409).json({ success: false, error: 'An update is already running.' });
-  const restart = await managerRestartInfo();
-  if (!restart.canRestart) return res.status(409).json({ success: false, error: restart.warning });
+  if (managerShuttingDown) return res.status(409).json({ success: false, error: 'The manager is restarting.' });
+  // Claim the update before anything is awaited, so a second request can't
+  // slip in while the first is still checking.
   updateInProgress = true;
   try {
+    const restart = await managerRestartInfo();
+    if (!restart.canRestart && !restart.manualRestart) {
+      updateInProgress = false;
+      return res.status(409).json({ success: false, error: restart.warning });
+    }
     const result = await updater.apply({ branch: branch || null });
+    if (restart.manualRestart) {
+      // Started from a terminal: the new code is in place; it runs after a manual restart.
+      updateInProgress = false;
+      return res.json({ success: true, ...result, manualRestart: true, message: restart.warning });
+    }
     res.json({ success: true, ...result });
     restartManagerProcess(`updated to ${result.to.slice(0, 7)}`);
   } catch (err) {
@@ -2919,7 +3031,20 @@ app.post('/api/manager/update', requireApiToken, async (req, res) => {
 // alert fires once until the condition clears (disk back under DISK_CLEAR_PCT).
 const monitorState = new Map(); // which alerts are currently raised (see health.healthAlerts)
 
+let monitorRunning = false;
+
 async function monitorDevices() {
+  // A pass can outlast the interval (slow ssh, a hung mount): never stack them.
+  if (monitorRunning || managerShuttingDown) return;
+  monitorRunning = true;
+  try {
+    await monitorDevicesOnce();
+  } finally {
+    monitorRunning = false;
+  }
+}
+
+async function monitorDevicesOnce() {
   let devices = [];
   try { devices = await remoteHosts.listTailscaleDevices(); } catch (_) { /* no Tailscale: this machine only */ }
   const self = devices.find(d => d.self) || { id: 'local', name: require('os').hostname(), self: true, online: true };
@@ -2934,7 +3059,10 @@ async function monitorDevices() {
     const user = (settings[device.id] || {}).user || '';
     const result = await deviceHealth.checkDeviceHealth(device, { user, fresh: true }).catch(() => null);
     if (result && result.ok) {
-      for (const alert of deviceHealth.healthAlerts(monitorState, device, result.health)) notifier.notify(alert);
+      // This machine is always 'local' for alert state: its Tailscale id isn't
+      // known until tailscaled is up, and a changing id would re-send alerts.
+      const alertDevice = device.self ? { ...device, id: 'local' } : device;
+      for (const alert of deviceHealth.healthAlerts(monitorState, alertDevice, result.health)) notifier.notify(alert);
     }
   }
 }
@@ -2942,9 +3070,11 @@ async function monitorDevices() {
 // Look for updates every 6 hours (and once shortly after starting), and send
 // one low-priority notification per new version found.
 async function backgroundUpdateCheck() {
+  if (updateInProgress || managerShuttingDown) return;
   try {
     const st = await updater.status({ fetch: true });
-    if (st.behind > 0 && st.remote && st.remote.commit !== lastNotifiedRemote) {
+    // Only when it can actually be applied (not blocked by local edits etc.).
+    if (st.canUpdate && st.behind > 0 && st.remote && st.remote.commit !== lastNotifiedRemote) {
       lastNotifiedRemote = st.remote.commit;
       notifier.notify({
         title: 'Server Manager update available',
@@ -2964,7 +3094,9 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
 
     console.log(`[manager] Updating program: ${programId}`);
 
-    const config = loadConfig();
+    // Edit a copy: a request rejected half-way must not leave the cached
+    // config changed (the next unrelated save would write it to disk).
+    const config = structuredClone(loadConfig());
     const programIndex = config.programs.findIndex(p => p.id === programId);
 
     if (programIndex === -1) {
@@ -3009,14 +3141,8 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
       }
       if (hp) program.healthPath = hp;
       else delete program.healthPath;
-      const running = processes.get(programId);
-      if (running) { running.httpHealth = null; running.lastHttpCheckAt = 0; }
     }
-    if (updates.restartOnCrash !== undefined) {
-      program.restartOnCrash = Boolean(updates.restartOnCrash);
-      // Turning it off also drops a restart that was about to fire.
-      if (!program.restartOnCrash) resetCrashTracking(programId);
-    }
+    if (updates.restartOnCrash !== undefined) program.restartOnCrash = Boolean(updates.restartOnCrash);
 
     // Validate the updated config
     validateConfig(config);
@@ -3027,6 +3153,14 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
     // Save updated config
     writeConfigFile(config);
     console.log(`[manager] Updated program: ${programId}`);
+
+    // Effects on the running program, now that the change is saved.
+    if (updates.healthPath !== undefined) {
+      const running = processes.get(programId);
+      if (running) { running.httpHealth = null; running.lastHttpCheckAt = 0; }
+    }
+    // Turning restart-on-crash off also drops a restart that was about to fire.
+    if (updates.restartOnCrash !== undefined && !program.restartOnCrash) resetCrashTracking(programId);
 
     // Clear cache
     cachedConfig = null;
@@ -3069,7 +3203,7 @@ app.post('/api/programs', requireApiToken, (req, res) => {
       });
     }
 
-    const config = loadConfig();
+    const config = structuredClone(loadConfig()); // see PUT: a rejected add must not touch the cache
 
     // Check for duplicate ID
     if (config.programs.find(p => p.id === newProgram.id)) {
@@ -3215,6 +3349,8 @@ app.delete('/api/programs/:id', requireApiToken, async (req, res) => {
     // Clean up process logs (keep the process entry if it's still shutting down;
     // its exit handler will clean it up).
     processLogs.delete(programId);
+    // A program re-added under the same id starts with a clean slate.
+    resetCrashTracking(programId);
 
     // Remove the folder last — after the config is updated and the process exited.
     let filesRemoved = false;

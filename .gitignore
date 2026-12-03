@@ -24,3 +24,5 @@ device-settings.json
 settings.json
 # Safety copies made before restoring a backup (may hold secrets).
 backups/
+# Previous packages kept during an in-app update (see self-update.js).
+node_modules.before-update/

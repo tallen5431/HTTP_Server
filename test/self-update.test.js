@@ -154,7 +154,7 @@ test('a new version that fails to load is rolled back, packages too', async (t) 
   assert.strictEqual(calls.installDeps, 0, 'packages unchanged, so nothing to reinstall');
 });
 
-test('rollback reinstalls the old packages when the new ones were installed', async (t) => {
+test('rollback restores the old packages without a second install', async (t) => {
   const r = makeRepos();
   t.after(r.cleanup);
   let installs = 0;
@@ -165,7 +165,7 @@ test('rollback reinstalls the old packages when the new ones were installed', as
   });
   r.publish('package-lock.json', '{"lockfileVersion":3,"x":1}\n', 'deps');
   await assert.rejects(updater.apply(), /undone/);
-  assert.strictEqual(installs, 2, 'new packages, then the old ones again');
+  assert.strictEqual(installs, 1, 'only the new packages; the old node_modules is moved back, not reinstalled');
 });
 
 test('switching to main from a branch you were testing', async (t) => {
@@ -266,4 +266,125 @@ test('version endpoint, and Restart Manager outside systemd comes back up', asyn
   const holder = findPortListener(port);
   replacementPid = holder && holder.pid;
   assert.ok(replacementPid && replacementPid !== child.pid);
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes: packages restored as they were, one git operation at a time,
+// single-branch clones, npm found next to the running node.
+// ---------------------------------------------------------------------------
+test('a failed package install puts the old node_modules back exactly; success discards the backup', async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  const modules = path.join(r.checkout, 'node_modules');
+  fs.mkdirSync(path.join(modules, 'old-pkg'), { recursive: true });
+  fs.writeFileSync(path.join(modules, 'old-pkg', 'index.js'), 'old');
+  const install = async () => {
+    fs.mkdirSync(path.join(modules, 'new-pkg'), { recursive: true }); // what npm ci would build
+    fs.writeFileSync(path.join(modules, 'new-pkg', 'index.js'), 'new');
+  };
+
+  const failing = createUpdater({ cwd: r.checkout, installDeps: install, smokeTest: async () => { throw new Error('boom'); } });
+  r.publish('package-lock.json', '{"lockfileVersion":3,"v":2}\n', 'deps v2');
+  await assert.rejects(failing.apply(), /Update failed and was undone: boom/);
+  assert.deepStrictEqual(fs.readdirSync(modules), ['old-pkg'], 'exactly the old packages, no reinstall needed');
+  assert.ok(!fs.existsSync(path.join(r.checkout, 'node_modules.before-update')));
+
+  const working = createUpdater({ cwd: r.checkout, installDeps: install, smokeTest: async () => {} });
+  await working.apply();
+  assert.deepStrictEqual(fs.readdirSync(modules), ['new-pkg']);
+  for (let i = 0; i < 20 && fs.existsSync(path.join(r.checkout, 'node_modules.before-update')); i++) await new Promise(res => setTimeout(res, 50));
+  assert.ok(!fs.existsSync(path.join(r.checkout, 'node_modules.before-update')), 'backup removed after success');
+});
+
+test('git operations never overlap: a status check waits for a running update', async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  const events = [];
+  let release;
+  const gate = new Promise(res => { release = res; });
+  const updater = createUpdater({
+    cwd: r.checkout,
+    installDeps: async () => {},
+    smokeTest: async () => { events.push('smoke-start'); await gate; events.push('smoke-end'); }
+  });
+  r.publish('server.js', 'module.exports = { v: 2 };\n', 'v2');
+  const applying = updater.apply();
+  while (!events.includes('smoke-start')) await new Promise(res => setTimeout(res, 20));
+  const checking = updater.status().then((st) => { events.push('status'); return st; });
+  await new Promise(res => setTimeout(res, 200));
+  assert.ok(!events.includes('status'), 'status is still waiting');
+  release();
+  await applying;
+  const st = await checking;
+  assert.deepStrictEqual(events, ['smoke-start', 'smoke-end', 'status']);
+  assert.strictEqual(st.reason, 'Already up to date.', 'and sees the finished update');
+});
+
+test('switching to main works from a single-branch clone', async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  git(r.publisher, 'checkout', '-q', '-b', 'feature');
+  write(r.publisher, 'f.txt', 'f\n');
+  commitAll(r.publisher, 'feature');
+  git(r.publisher, 'push', '-q', 'origin', 'feature');
+  const single = path.join(r.root, 'single');
+  git(r.root, 'clone', '-q', '--single-branch', '-b', 'feature', r.origin, single);
+  const updater = createUpdater({ cwd: single, installDeps: async () => {}, smokeTest: async () => {} });
+  const st = await updater.status({ fetch: true, branch: 'main' });
+  assert.strictEqual(st.canUpdate, true, st.reason);
+  await updater.apply({ branch: 'main' });
+  assert.strictEqual(git(single, 'symbolic-ref', '--short', 'HEAD'), 'main');
+  const missing = await updater.status({ fetch: true, branch: 'nope' });
+  assert.match(missing.reason, /has no branch "nope"|Couldn't reach/);
+});
+
+// The layout of normal Node installs (apt, nodejs.org, nvm, setup-node): npm
+// ships next to node. Some runners (e.g. `npx node@18`) have no npm there.
+const NPM_NEXT_TO_NODE = [
+  path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+].some(f => fs.existsSync(f));
+
+test('npm is run with the node that runs the manager (works without node on PATH)', { skip: !NPM_NEXT_TO_NODE && 'no npm next to this node' }, async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  write(r.checkout, 'package.json', '{"name":"x","version":"1.0.0","private":true}\n');
+  write(r.checkout, 'package-lock.json', JSON.stringify({ name: 'x', version: '1.0.0', lockfileVersion: 3, requires: true, packages: { '': { name: 'x', version: '1.0.0' } } }) + '\n');
+  commitAll(r.checkout, 'empty lockfile');
+  git(r.checkout, 'push', '-q', 'origin', 'HEAD:main');
+  git(r.publisher, 'pull', '-q', 'origin', 'main');
+  r.publish('package-lock.json', JSON.stringify({ name: 'x', version: '1.0.0', lockfileVersion: 3, requires: true, packages: { '': { name: 'x', version: '1.0.0' } }, v: 2 }) + '\n', 'deps touch');
+  const original = process.env.PATH;
+  process.env.PATH = '/usr/bin:/bin'; // like systemd's default: no nvm or /opt/node
+  t.after(() => { process.env.PATH = original; });
+  const updater = createUpdater({ cwd: r.checkout, smokeTest: async () => {} }); // the real npm ci
+  const res = await updater.apply();
+  assert.strictEqual(res.depsInstalled, true);
+});
+
+test('started from a terminal: no self-restart that would leave the terminal; update asks for a manual restart', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manager-tty-test-'));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ programs: [] }));
+  const port = await freePort();
+  const env = { ...process.env, PORT: String(port), MANAGER_HOST: '127.0.0.1', MANAGER_API_TOKEN: 'tok',
+    CONFIG_FILE: path.join(dir, 'config.json'), PROJECTS_DIR: path.join(dir, 'projects'),
+    MANAGER_LOG_DIR: path.join(dir, 'logs'), MANAGER_QUICK_COMMANDS_FILE: path.join(dir, 'qc.json') };
+  delete env.INVOCATION_ID;
+  // The terminal's pseudo-terminal helper gives the manager a real TTY, as in `./start-manager.sh`.
+  const child = spawn('python3', [path.join(__dirname, '..', 'remote-hosts', 'pty-bridge.py'), '24', '80', '--',
+    process.execPath, path.join(__dirname, '..', 'server.js')], { cwd: path.join(__dirname, '..'), env, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => { child.kill('SIGTERM'); setTimeout(() => fs.rmSync(dir, { recursive: true, force: true }), 500); });
+  const api = (method, p) => fetch(`http://127.0.0.1:${port}${p}`, { method, headers: { Authorization: 'Bearer tok' } }).then(r => r.json().then(b => ({ status: r.status, body: b })));
+  let up = false;
+  for (let i = 0; i < 100 && !up; i++) { await sleep(100); up = await api('GET', '/api/health').then(() => true, () => false); }
+  assert.ok(up, 'manager started in the pseudo-terminal');
+
+  const version = (await api('GET', '/api/manager/version')).body;
+  assert.strictEqual(version.restart.managedBy, 'terminal');
+  assert.strictEqual(version.restart.canRestart, false);
+  assert.strictEqual(version.restart.manualRestart, true);
+  const restart = await api('POST', '/api/restart-manager');
+  assert.strictEqual(restart.status, 409);
+  assert.match(restart.body.error, /started from a terminal/);
+  assert.strictEqual(child.exitCode, null, 'still running in its terminal');
 });

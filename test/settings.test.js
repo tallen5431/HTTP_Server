@@ -189,3 +189,13 @@ test('settings page and backup: end to end', async (t) => {
     assert.strictEqual(fs.statSync(path.join(dir, 'backups', saved[0])).mode & 0o777, 0o600);
   });
 });
+
+test('a Settings-page ntfy URL never borrows the env file\'s token', () => {
+  const env = { MANAGER_NTFY_URL: 'https://ntfy.home.example/alerts', MANAGER_NTFY_TOKEN: 'tk_private' };
+  const fromEnv = settingsStore.effectiveNotificationConfig({ notifications: {} }, env);
+  assert.deepStrictEqual([fromEnv.config.ntfyUrl, fromEnv.config.ntfyToken], ['https://ntfy.home.example/alerts', 'tk_private']);
+  const overridden = settingsStore.effectiveNotificationConfig({ notifications: { ntfyUrl: 'https://ntfy.sh/random' } }, env);
+  assert.deepStrictEqual([overridden.config.ntfyToken, overridden.sources.ntfyToken], ['', null]);
+  const paired = settingsStore.effectiveNotificationConfig({ notifications: { ntfyUrl: 'https://ntfy.sh/random', ntfyToken: 'tk_mine' } }, env);
+  assert.strictEqual(paired.config.ntfyToken, 'tk_mine');
+});

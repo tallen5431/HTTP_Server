@@ -25,7 +25,8 @@ async function refreshUpdateBadge() {
 }
 
 function setUpdateBadge(st) {
-  const count = st && st.behind > 0 && !st.switching ? st.behind : 0;
+  // Only updates that can actually be applied (not blocked by local edits etc.).
+  const count = st && st.canUpdate && st.behind > 0 && !st.switching ? st.behind : 0;
   const badge = document.getElementById('updateBadge');
   badge.textContent = count ? String(count) : '';
   badge.classList.toggle('hidden', !count);
@@ -82,6 +83,7 @@ function renderUpdate(st) {
   }
 
   apply.disabled = updateBusy || !st.canUpdate;
+  document.getElementById('btnSwitchMain').disabled = updateBusy;
 }
 
 async function loadUpdateStatus({ check = false, branch = null } = {}) {
@@ -138,17 +140,24 @@ async function waitForNewVersion(commit) {
     await new Promise(r => setTimeout(r, 1500));
   }
   updateBusy = false;
+  document.getElementById('btnCheckUpdates').disabled = false;
+  document.getElementById('btnSwitchMain').disabled = false;
   setUpdateState("The manager hasn't come back yet. Give it a minute, then reload the page. " +
     'If it stays down, check `systemctl status http-server-manager` on the server.', 'warn');
 }
 
+// Returns false when the person cancelled the confirmation.
 async function runUpdate(branch = null) {
+  if (updateBusy) return true;
   const what = branch ? `switch the manager to ${branch}` : 'update the manager';
-  if (!confirm(`${what[0].toUpperCase()}${what.slice(1)} and restart it?\n\n` +
-      'Running programs are stopped for the restart; ones with Autostart on start again by themselves.')) return;
+  const manual = lastVersion && lastVersion.restart && lastVersion.restart.manualRestart;
+  if (!confirm(`${what[0].toUpperCase()}${what.slice(1)}${manual ? '' : ' and restart it'}?\n\n` + (manual
+      ? "It was started from a terminal, so you'll restart it there afterwards to run the new version."
+      : 'Running programs are stopped for the restart; ones with Autostart on start again by themselves.'))) return false;
   updateBusy = true;
   document.getElementById('btnApplyUpdate').disabled = true;
   document.getElementById('btnCheckUpdates').disabled = true;
+  document.getElementById('btnSwitchMain').disabled = true;
   setUpdateState('Updating… (installing packages, if needed, can take a minute)', 'pending');
   try {
     const res = await api('/api/manager/update', {
@@ -158,19 +167,29 @@ async function runUpdate(branch = null) {
     });
     const result = await res.json();
     if (!res.ok || !result.success) throw new Error(result.error || `HTTP ${res.status}`);
+    if (result.manualRestart) {
+      updateBusy = false;
+      document.getElementById('btnCheckUpdates').disabled = false;
+      document.getElementById('btnSwitchMain').disabled = false;
+      setUpdateState(`Updated to ${result.to.slice(0, 7)}. Restart the manager in its terminal (Ctrl+C, then ./start-manager.sh) to run it.`, 'ok');
+      return true;
+    }
     setUpdateState(`Updated to ${result.to.slice(0, 7)}${result.depsInstalled ? ' (packages reinstalled)' : ''}. Restarting…`, 'pending');
     await waitForNewVersion(result.to);
   } catch (err) {
     updateBusy = false;
     document.getElementById('btnCheckUpdates').disabled = false;
+    document.getElementById('btnSwitchMain').disabled = false;
     if (err.message === 'Unauthorized') return;
     setUpdateState(err.message, 'warn');
     showToast('Update failed; nothing was changed', 'error', 6000);
     if (lastVersion) document.getElementById('btnApplyUpdate').disabled = !lastVersion.canUpdate;
   }
+  return true;
 }
 
 async function switchToMain() {
+  if (updateBusy) return;
   const branch = (lastVersion && lastVersion.defaultBranch) || 'main';
   setUpdateState(`Checking ${branch}…`, 'pending');
   try {
@@ -179,7 +198,8 @@ async function switchToMain() {
       setUpdateState(st.reason || `Can't switch to ${branch} right now.`, 'warn');
       return;
     }
-    await runUpdate(branch);
+    // Cancelled: put the dialog back the way it was.
+    if (!(await runUpdate(branch)) && lastVersion) renderUpdate(lastVersion);
   } catch (err) {
     if (err.message !== 'Unauthorized') setUpdateState(err.message, 'warn');
   }
