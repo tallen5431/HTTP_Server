@@ -18,6 +18,8 @@ A simple, self-configuring HTTP server manager that automatically detects your n
 - **🌍 Remote Access**: Tailscale-aware URLs so you can manage the server and reach your programs from anywhere, privately
 - **❤️ Health Checks**: Live TCP port probing shows *listening* vs *running-but-not-serving* vs *crashed (exit code)* — not just "process alive"
 - **⏻ Autostart Toggle**: Flip autostart-on-boot per program right from its card
+- **🔁 Restart on Crash**: Per-program switch; a program that exits with an error is started again after a growing delay, and the manager gives up (and says so) after 5 crashes in 10 minutes
+- **🔔 Phone Notifications**: Optional crash alerts through [ntfy](https://ntfy.sh) or a Discord webhook
 - **🗂️ Persistent Logs**: Program output is mirrored to disk, so history survives a manager restart
 - **🖥️ Tailnet SSH Terminal**: Lists every device on your tailnet and opens an SSH terminal to one in the browser (see [SSH Terminal](#ssh-terminal-for-tailnet-devices))
 
@@ -195,6 +197,33 @@ You can also give a program an HTTPS Tailscale URL with `preferTailscale` /
 
 Whichever transport you pick, still set a token — a single compromised device on
 your private network should not inherit command access to this machine.
+
+### Restart on crash and notifications
+
+Turn on **Restart on crash** on a program's card and, when it exits with an
+error, the manager starts it again after 2s, then 5s, 15s, 30s and 60s for
+repeat crashes. After 5 crashes within 10 minutes it gives up and the card says
+so, until you start it by hand. The card shows the countdown; **Stop** during
+the countdown cancels the restart. A clean exit (code 0), Stop, Restart
+Manager and shutting the manager down never count as crashes.
+
+To get a notification on your phone when a program crashes, the manager gives
+up, or the manager starts, add one or both of these to
+`/etc/http-server-manager.env` and restart the service:
+
+```bash
+# ntfy: install the ntfy app, subscribe to a hard-to-guess topic name
+MANAGER_NTFY_URL=https://ntfy.sh/your-long-random-topic
+# MANAGER_NTFY_TOKEN=tk_...   # only for a protected topic / self-hosted server
+
+# and/or a Discord channel webhook
+MANAGER_DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
+```
+
+On public ntfy.sh anyone who knows the topic name can read it, so make it long
+and random (e.g. `openssl rand -hex 12`). Notifications carry the program name
+and exit code only, never log output. Restarting the service sends a
+"Server Manager started" notification, which doubles as a test.
 
 ### SSH Terminal for tailnet devices
 
@@ -481,6 +510,9 @@ You can configure the server using these environment variables:
   only ever enabled when `MANAGER_API_TOKEN` is set.
 - `MANAGER_QUICK_COMMANDS_FILE`: Where saved terminal quick commands are stored
   (default: `quick-commands.json` next to the install; owner-only, may hold passwords)
+- `MANAGER_NTFY_URL` / `MANAGER_NTFY_TOKEN`: ntfy topic URL (and optional token)
+  for crash notifications. See [Restart on crash and notifications](#restart-on-crash-and-notifications)
+- `MANAGER_DISCORD_WEBHOOK`: Discord webhook URL for crash notifications
 - `MANAGER_LOG_DIR`: Where per-program logs are mirrored to disk (default: `logs/`)
 - `TAILSCALE_HOSTNAME` / `TS_CERT_DOMAIN`: Tailscale MagicDNS hostname for HTTPS
   program URLs when the `tailscale` CLI isn't available to the manager
@@ -542,13 +574,13 @@ endpoint below requires the `Authorization: Bearer` header** — only
 **Program Control:**
 - `GET /api/programs` - List all programs and their status
 - `POST /api/programs/:id/start` - Start a program
-- `POST /api/programs/:id/stop` - Stop a program
+- `POST /api/programs/:id/stop` - Stop a program (or cancel a pending crash restart)
 - `POST /api/programs/:id/restart` - Restart a program (waits for the real exit, then starts)
 - `GET /api/programs/:id/logs` - Get program logs
 
 **Program Management:**
 - `POST /api/programs` - Add a new program
-- `PUT /api/programs/:id` - Update a program (name, path, url, env, `autostart`)
+- `PUT /api/programs/:id` - Update a program (name, path, url, env, `autostart`, `restartOnCrash`)
 - `DELETE /api/programs/:id` - Remove a program (add `?removeFiles=1` to also delete its folder from disk, confined to the projects directory; default keeps the files)
 
 **Configuration:**

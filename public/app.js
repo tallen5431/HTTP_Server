@@ -625,6 +625,11 @@ function createProgramCard(program) {
   });
 
   // Autostart toggle — writes the boolean via the existing PUT endpoint.
+  const restartToggle = card.querySelector('.restart-toggle');
+  restartToggle.addEventListener('change', () => {
+    setRestartOnCrash(program.id, restartToggle.checked, restartToggle);
+  });
+
   const autostartToggle = card.querySelector('.autostart-toggle');
   if (autostartToggle) {
     autostartToggle.addEventListener('change', () => {
@@ -744,6 +749,20 @@ function updateProgramCard(card, program) {
   // Autostart toggle reflects server state.
   const autostartToggle = card.querySelector('.autostart-toggle');
   if (autostartToggle) autostartToggle.checked = Boolean(program.autostart);
+  card.querySelector('.restart-toggle').checked = Boolean(program.restartOnCrash);
+
+  // A crash restart waiting to fire, or one the manager gave up on.
+  const restart = program.restart;
+  const restartRow = card.querySelector('.program-restart-row');
+  const restartValue = card.querySelector('.program-restart');
+  restartRow.classList.toggle('hidden', !restart);
+  restartRow.classList.toggle('restart-gave-up', Boolean(restart && restart.gaveUp));
+  card._restartDue = restart && restart.pending ? Date.now() + restart.inMs : null;
+  if (restart && restart.pending) {
+    renderRestartCountdown(card, restart);
+  } else if (restart && restart.gaveUp) {
+    restartValue.textContent = `gave up after ${restart.crashes} crashes in 10 min. Start it once it's fixed.`;
+  }
 
   const btnStart = card.querySelector('.btn-start');
   const btnStop = card.querySelector('.btn-stop');
@@ -751,12 +770,15 @@ function updateProgramCard(card, program) {
 
   // Only the buttons that apply: Start when stopped, Stop/Restart when running.
   const running = program.status === 'running';
+  // While a crash restart is waiting, Stop cancels it (and Start starts now).
+  const restartPending = Boolean(restart && restart.pending);
   btnStart.classList.toggle('hidden', running);
-  btnStop.classList.toggle('hidden', !running);
+  btnStop.classList.toggle('hidden', !running && !restartPending);
   btnRestart.classList.toggle('hidden', !running);
   btnStart.disabled = running;
-  btnStop.disabled = !running;
+  btnStop.disabled = !running && !restartPending;
   btnRestart.disabled = !running;
+  btnStop.title = restartPending ? 'Cancel the automatic restart' : 'Stop';
 }
 
 function closeCardMenus() {
@@ -808,7 +830,8 @@ async function stopProgram(id, button) {
     const result = await response.json();
 
     if (result.success) {
-      showToast(`Stopped ${id}`, 'success');
+      const cancelled = result.data && result.data.status === 'restart cancelled';
+      showToast(cancelled ? `Automatic restart cancelled for ${id}` : `Stopped ${id}`, 'success');
     } else {
       showToast(`Failed to stop: ${result.error}`, 'error');
     }
@@ -905,6 +928,33 @@ async function setAutostart(id, enabled, toggleEl) {
     }
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast('Failed to update autostart', 'error');
+    if (toggleEl) toggleEl.checked = !enabled;
+  }
+}
+
+// Counts down locally between status updates (ticked from the uptime timer).
+function renderRestartCountdown(card, restart) {
+  const seconds = Math.max(1, Math.round((card._restartDue - Date.now()) / 1000));
+  card.querySelector('.program-restart').textContent =
+    `in ${seconds}s (attempt ${restart.attempt} of ${restart.maxAttempts})`;
+}
+
+async function setRestartOnCrash(id, enabled, toggleEl) {
+  try {
+    const res = await api(`/api/programs/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restartOnCrash: enabled })
+    });
+    const result = await res.json();
+    if (result.success) {
+      showToast(`Restart on crash ${enabled ? 'on' : 'off'} for ${id}`, 'success', 2000);
+    } else {
+      showToast(`Failed: ${result.error}`, 'error');
+      if (toggleEl) toggleEl.checked = !enabled;
+    }
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast('Failed to update restart on crash', 'error');
     if (toggleEl) toggleEl.checked = !enabled;
   }
 }
@@ -1628,6 +1678,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (program && program.status === 'running' && program.uptime) {
         element.textContent = formatUptime(program.uptime);
       }
+    });
+    // Crash-restart countdowns.
+    document.querySelectorAll('.program-card').forEach(card => {
+      if (!card._restartDue) return;
+      const program = currentPrograms.find(p => p.id === card.getAttribute('data-program-id'));
+      if (program && program.restart && program.restart.pending) renderRestartCountdown(card, program.restart);
     });
   }, 1000);
 

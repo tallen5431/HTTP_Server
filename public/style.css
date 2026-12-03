@@ -2261,3 +2261,17 @@ html.terminal-open body {
 .terminal-scroll-bottom.hidden {
   display: none;
 }
+
+/* Restart on crash: the countdown, or the "gave up" notice. */
+.program-restart-row .value {
+  color: #8a5a00;
+}
+
+.program-restart-row.restart-gave-up .value {
+  color: #c62828;
+  font-weight: 600;
+}
+
+.program-restart-row.hidden {
+  display: none;
+}

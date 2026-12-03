@@ -124,6 +124,19 @@
             </label>
           </span>
         </div>
+        <div class="info-row program-crash-row">
+          <span class="label">Restart on crash:</span>
+          <span class="value">
+            <label class="switch" title="If it exits with an error, start it again (gives up after 5 crashes in 10 minutes)">
+              <input type="checkbox" class="restart-toggle">
+              <span class="slider"></span>
+            </label>
+          </span>
+        </div>
+        <div class="info-row program-restart-row hidden">
+          <span class="label">Restart:</span>
+          <span class="value program-restart"></span>
+        </div>
       </div>
       <div class="program-actions">
         <button class="btn btn-success btn-start" title="Start">

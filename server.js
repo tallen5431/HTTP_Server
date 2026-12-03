@@ -10,6 +10,8 @@ const express = require('express');
 const WebSocket = require('ws');
 const remoteHosts = require('./remote-hosts');
 const quickCommands = require('./remote-hosts/quick-commands');
+const { planRestart } = require('./restart-policy');
+const { createNotifier } = require('./notify');
 
 // Configuration
 const CONFIG_FILE = process.env.CONFIG_FILE || './config.json';
@@ -49,6 +51,13 @@ const TERMINAL_POLICY = remoteHosts.terminalPolicy({
   setting: process.env.MANAGER_SSH_TERMINAL
 });
 
+// Optional phone notifications (ntfy and/or Discord). See notify.js.
+const notifier = createNotifier({
+  ntfyUrl: process.env.MANAGER_NTFY_URL || '',
+  ntfyToken: process.env.MANAGER_NTFY_TOKEN || '',
+  discordWebhook: process.env.MANAGER_DISCORD_WEBHOOK || ''
+});
+
 // Saved per-device terminal commands. Owner-only and git-ignored, since
 // commands can include passwords. See remote-hosts/quick-commands.js.
 const QUICK_COMMANDS_FILE = process.env.MANAGER_QUICK_COMMANDS_FILE ||
@@ -85,7 +94,8 @@ function mergeExistingProgramOverrides(newProgram, existingProgram) {
     'host',
     'preferTailscale',
     'omitPortInUrl',
-    'autostart'
+    'autostart',
+    'restartOnCrash'
   ];
 
   for (const key of preserveWhenUnset) {
@@ -129,6 +139,14 @@ const processes = new Map();
 const processLogs = new Map();
 // Why each program last stopped, so the UI can tell a clean stop from a crash.
 const lastExit = new Map(); // programId -> { code, signal, time, clean }
+// Restart on crash (see restart-policy.js): recent crash times, restarts waiting
+// to fire, and programs the manager gave up on until someone starts them.
+const crashHistory = new Map();    // programId -> [time, ...]
+const pendingRestarts = new Map(); // programId -> { timer, at, attempt, maxAttempts }
+const restartGaveUp = new Map();   // programId -> { crashes, time }
+// Set while the manager itself is going down, so the children it stops on the
+// way out aren't treated as crashes (and restarted, or reported).
+let managerShuttingDown = false;
 // Destination paths with an import/update in flight, so two concurrent imports of
 // the same folder can't race (one clone's failure-cleanup deleting the other's
 // fresh checkout, or colliding on git's index.lock).
@@ -271,10 +289,12 @@ function validateConfig(config) {
       delete program.url;
     }
 
-    // Validate autostart if present (should be boolean)
-    if (program.autostart !== undefined && typeof program.autostart !== 'boolean') {
-      console.warn(`Program "${program.id}" has a non-boolean autostart; this will be ignored.`);
-      delete program.autostart;
+    // Validate autostart / restartOnCrash if present (should be boolean)
+    for (const key of ['autostart', 'restartOnCrash']) {
+      if (program[key] !== undefined && typeof program[key] !== 'boolean') {
+        console.warn(`Program "${program.id}" has a non-boolean ${key}; this will be ignored.`);
+        delete program[key];
+      }
     }
   });
 
@@ -579,6 +599,8 @@ function getProgramStatus(programId, config, urlContext = null) {
     reachable: isRunning ? (proc.reachable === undefined ? null : proc.reachable) : null,
     exitCode: !isRunning && exit ? (exit.signal ? `signal ${exit.signal}` : exit.code) : null,
     autostart: Boolean(program.autostart),
+    restartOnCrash: Boolean(program.restartOnCrash),
+    restart: restartStatus(programId),
     url: generateProgramUrl(program, config, proc && proc.actualPort, urlContext),
     urls: generateProgramUrls(program, config, proc && proc.actualPort),
     pid: isRunning ? proc.pid : null,
@@ -1250,8 +1272,12 @@ function parseListeningPortFromLog(line) {
 }
 
 // Start programs and manage processes
-function startProgram(programId, config) {
+// `auto` is set only by the restart-on-crash timer. Any other start (a person,
+// autostart, an import) is a fresh beginning: forget earlier crashes and any
+// "gave up", and drop a restart that was still waiting.
+function startProgram(programId, config, { auto = false } = {}) {
   const program = getProgramConfig(programId, config);
+  if (!auto) resetCrashTracking(programId);
   const existingProcess = processes.get(programId);
 
   // Clean up exited processes before starting
@@ -1357,14 +1383,11 @@ function startProgram(programId, config) {
 
     // A code-0 exit, or one we initiated via Stop, is clean; anything else is a
     // crash the UI should surface.
-    lastExit.set(programId, {
-      code,
-      signal,
-      time: Date.now(),
-      clean: code === 0 || proc.stoppedByUser === true
-    });
+    const clean = code === 0 || proc.stoppedByUser === true;
+    lastExit.set(programId, { code, signal, time: Date.now(), clean });
     processes.delete(programId);
 
+    if (!clean) handleCrash(programId, desc);
     broadcastStatus();
   });
 
@@ -1405,7 +1428,15 @@ function signalProcessTree(proc, signal) {
 
 function stopProgram(programId) {
   const proc = processes.get(programId);
+  // Stop while a crash restart is waiting means "don't bring it back".
+  const hadPendingRestart = pendingRestarts.has(programId);
+  resetCrashTracking(programId);
   if (!proc || !proc.isRunning) {
+    if (hadPendingRestart) {
+      appendProgramLog(programId, '[system] Automatic restart cancelled');
+      scheduleBroadcast();
+      return { id: programId, status: 'restart cancelled' };
+    }
     throw new Error('Program is not running');
   }
 
@@ -1456,7 +1487,7 @@ function stopProgramAndWait(programId, timeoutMs = 12000) {
 // listening socket yet, so relaunching too early hits EADDRINUSE and the fresh
 // process crashes. Assumes any previous instance was already stopped/awaited.
 // Shared by /api/programs/:id/restart and the import-update auto-restart.
-async function startProgramWhenPortFree(programId, config) {
+async function startProgramWhenPortFree(programId, config, options) {
   await new Promise(r => setTimeout(r, 300));
   const program = getProgramConfig(programId, config);
   const expectedPort = program && program.env && (program.env.PORT || program.env.port);
@@ -1466,7 +1497,109 @@ async function startProgramWhenPortFree(programId, config) {
       await new Promise(r => setTimeout(r, 200));
     }
   }
-  return startProgram(programId, config);
+  return startProgram(programId, config, options);
+}
+
+// ---------------------------------------------------------------------------
+// Restart on crash
+// ---------------------------------------------------------------------------
+function resetCrashTracking(programId) {
+  const pending = pendingRestarts.get(programId);
+  if (pending) clearTimeout(pending.timer);
+  pendingRestarts.delete(programId);
+  crashHistory.delete(programId);
+  restartGaveUp.delete(programId);
+}
+
+function cancelAllPendingRestarts() {
+  for (const pending of pendingRestarts.values()) clearTimeout(pending.timer);
+  pendingRestarts.clear();
+}
+
+// For the status payload: a restart waiting to fire, or that we gave up.
+function restartStatus(programId) {
+  const pending = pendingRestarts.get(programId);
+  if (pending) {
+    return {
+      pending: true,
+      inMs: Math.max(0, pending.at - Date.now()),
+      attempt: pending.attempt,
+      maxAttempts: pending.maxAttempts
+    };
+  }
+  const gaveUp = restartGaveUp.get(programId);
+  if (gaveUp) return { gaveUp: true, crashes: gaveUp.crashes };
+  return null;
+}
+
+// A program exited with an error (not via Stop). Report it, and bring it back
+// if its "Restart on crash" switch is on, within the limits of restart-policy.
+function handleCrash(programId, desc) {
+  if (managerShuttingDown) return;
+  let program = null;
+  try { program = loadConfig().programs.find(p => p.id === programId) || null; } catch (_) { /* keep null */ }
+  if (!program) return; // deleted meanwhile
+  const name = program.name || programId;
+
+  if (!program.restartOnCrash) {
+    notifier.notify({
+      title: `${name} crashed`,
+      message: `Exited with ${desc}. Restart on crash is off.`,
+      priority: 'high',
+      tags: ['warning']
+    });
+    return;
+  }
+
+  const plan = planRestart([...(crashHistory.get(programId) || []), Date.now()]);
+  crashHistory.set(programId, plan.recent);
+
+  if (plan.giveUp) {
+    restartGaveUp.set(programId, { crashes: plan.crashes, time: Date.now() });
+    appendProgramLog(programId,
+      `[system] Gave up restarting after ${plan.crashes} crashes in 10 minutes. Start it by hand once it's fixed.`);
+    notifier.notify({
+      title: `${name} keeps crashing`,
+      message: `Exited with ${desc}. Gave up after ${plan.crashes} crashes in 10 minutes; start it by hand once it's fixed.`,
+      priority: 'urgent',
+      tags: ['rotating_light']
+    });
+    return;
+  }
+
+  const seconds = Math.round(plan.delayMs / 1000);
+  appendProgramLog(programId,
+    `[system] Crashed (${desc}); restarting in ${seconds}s (attempt ${plan.attempt} of ${plan.maxAttempts})`);
+  notifier.notify({
+    title: `${name} crashed`,
+    message: `Exited with ${desc}. Restarting in ${seconds}s (attempt ${plan.attempt} of ${plan.maxAttempts}).`,
+    priority: 'high',
+    tags: ['warning']
+  });
+
+  const timer = setTimeout(async () => {
+    pendingRestarts.delete(programId);
+    if (managerShuttingDown) return;
+    const current = processes.get(programId);
+    if (current && current.isRunning) return; // someone started it meanwhile
+    let config;
+    try { config = loadConfig(); } catch (_) { config = cachedConfig; }
+    const stillWanted = config && config.programs.find(p => p.id === programId && p.restartOnCrash);
+    if (!stillWanted) return; // deleted, or the switch was turned off
+    try {
+      await startProgramWhenPortFree(programId, config, { auto: true });
+      appendProgramLog(programId, `[system] Restarted automatically (attempt ${plan.attempt})`);
+    } catch (err) {
+      // Couldn't even launch (Start.sh gone, ...): counts as another crash.
+      appendProgramLog(programId, `[system] Automatic restart failed: ${err.message}`);
+      handleCrash(programId, `a failed start (${err.message})`);
+    }
+    broadcastStatus();
+  }, plan.delayMs);
+  if (timer.unref) timer.unref();
+  pendingRestarts.set(programId, {
+    timer, at: Date.now() + plan.delayMs, attempt: plan.attempt, maxAttempts: plan.maxAttempts
+  });
 }
 
 // Launch all programs marked with autostart: true
@@ -2180,6 +2313,8 @@ app.post('/api/restart-manager', requireApiToken, (req, res) => {
   // Signal every child process group before exiting so they aren't orphaned.
   // Orphans keep holding their ports and can no longer be managed; the SIGINT
   // shutdown path does the same. Programs marked autostart come back on relaunch.
+  managerShuttingDown = true;
+  cancelAllPendingRestarts();
   for (const [id, proc] of processes.entries()) {
     if (proc.isRunning) {
       console.log(`[manager] Stopping ${id} before restart...`);
@@ -2228,6 +2363,11 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
     if (updates.env !== undefined) program.env = updates.env;
     // Allow toggling autostart from the UI.
     if (updates.autostart !== undefined) program.autostart = Boolean(updates.autostart);
+    if (updates.restartOnCrash !== undefined) {
+      program.restartOnCrash = Boolean(updates.restartOnCrash);
+      // Turning it off also drops a restart that was about to fire.
+      if (!program.restartOnCrash) resetCrashTracking(programId);
+    }
 
     // Validate the updated config
     validateConfig(config);
@@ -2617,6 +2757,9 @@ async function startServer() {
       }
     }
 
+    console.log(notifier.channels.length
+      ? `🔔 Notifications: ${notifier.channels.join(' + ')}`
+      : '🔕 Notifications off (set MANAGER_NTFY_URL or MANAGER_DISCORD_WEBHOOK to get crash alerts).');
     console.log(TERMINAL_POLICY.enabled
       ? '🖥  SSH terminal ENABLED for tailnet devices (MANAGER_SSH_TERMINAL=0 to disable).'
       : `🖥  SSH terminal off: ${TERMINAL_POLICY.reason}`);
@@ -2642,6 +2785,15 @@ async function startServer() {
 
     // Launch any programs marked with autostart: true
     launchAutostart(activeConfig);
+
+    // Also confirms notifications work: restart the service and your phone pings.
+    const autostarted = activeConfig.programs.filter(p => p.autostart === true).length;
+    notifier.notify({
+      title: `Server Manager started on ${require('os').hostname()}`,
+      message: `${activeConfig.programs.length} program(s), ${autostarted} set to autostart.`,
+      priority: 'low',
+      tags: ['white_check_mark']
+    });
   });
 
   // Graceful shutdown
@@ -2654,6 +2806,8 @@ async function startServer() {
     });
 
     remoteHosts.closeAllTerminalSessions();
+    managerShuttingDown = true;
+    cancelAllPendingRestarts();
 
     // Kill all running child processes (whole group each, so nothing is orphaned)
     for (const [id, proc] of processes.entries()) {
