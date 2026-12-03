@@ -17,6 +17,7 @@ A simple, self-configuring HTTP server manager that automatically detects your n
 - **🔐 Token Login**: Optional access token with an in-UI sign-in (stored per device) — required before exposing the manager beyond your machine
 - **🌍 Remote Access**: Tailscale-aware URLs so you can manage the server and reach your programs from anywhere, privately
 - **❤️ Health Checks**: Live TCP port probing shows *listening* vs *running-but-not-serving* vs *crashed (exit code)* — not just "process alive"
+- **⭐ Pin, Sort, Notes**: Pin favourites to the top with ☆, sort by name or running-first (remembered per browser), and give each program a short note shown on its card
 - **⏻ Autostart Toggle**: Flip autostart-on-boot per program right from its card
 - **🔁 Restart on Crash**: Per-program switch; a program that exits with an error is started again after a growing delay, and the manager gives up (and says so) after 5 crashes in 10 minutes
 - **🔔 Phone Notifications**: Optional crash alerts through [ntfy](https://ntfy.sh) or a Discord webhook
@@ -629,7 +630,7 @@ endpoint below requires the `Authorization: Bearer` header** — only
 
 **Program Management:**
 - `POST /api/programs` - Add a new program
-- `PUT /api/programs/:id` - Update a program (name, path, url, env, `autostart`, `restartOnCrash`)
+- `PUT /api/programs/:id` - Update a program (name, path, url, env, `autostart`, `restartOnCrash`, `healthPath`, `pinned`, `note`)
 - `DELETE /api/programs/:id` - Remove a program (add `?removeFiles=1` to also delete its folder from disk, confined to the projects directory; default keeps the files)
 
 **Configuration:**

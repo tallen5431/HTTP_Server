@@ -104,3 +104,29 @@ test('saving config is atomic: valid JSON, no temp files left behind', async (t)
   assert.strictEqual(saved.programs[0].restartOnCrash, false);
   assert.deepStrictEqual(fs.readdirSync(dir).filter(n => n.endsWith('.tmp')), []);
 });
+
+test('pin and note: saved, validated, shown in status, kept through rediscovery', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manager-config-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ programs: [makeProject(dir, 'app')] }));
+  const manager = await startManager(dir);
+  t.after(manager.stop);
+
+  assert.strictEqual((await manager.api('PUT', '/api/programs/app', { pinned: true, note: '  Minecraft, port 25565 ' })).success, true);
+  let status = (await manager.api('GET', '/api/programs'))[0];
+  assert.strictEqual(status.pinned, true);
+  assert.strictEqual(status.note, 'Minecraft, port 25565');
+  const tooLong = await manager.api('PUT', '/api/programs/app', { note: 'x'.repeat(201) });
+  assert.strictEqual(tooLong.success, false);
+  assert.match(tooLong.error, /under 200/);
+  await manager.api('PUT', '/api/programs/app', { pinned: false, note: '' });
+  status = (await manager.api('GET', '/api/programs'))[0];
+  assert.deepStrictEqual([status.pinned, status.note], [false, '']);
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).programs[0];
+  assert.ok(!('pinned' in saved) && !('note' in saved), 'cleared fields are removed, not stored empty');
+
+  const { mergeExistingProgramOverrides } = require('../server.js');
+  const fresh = { id: 'app', name: 'app', path: '/x', env: {} };
+  mergeExistingProgramOverrides(fresh, { pinned: true, note: 'keep me', healthPath: '/health' });
+  assert.deepStrictEqual([fresh.pinned, fresh.note, fresh.healthPath], [true, 'keep me', '/health']);
+});

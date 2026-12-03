@@ -7,6 +7,8 @@ let intentionalClose = false;
 let currentPrograms = [];
 let searchQuery = '';
 let statusFilter = 'all'; // 'all' | 'running' | 'stopped', set by tapping the stats
+// 'name' | 'running' (running first); pinned programs always come first.
+let sortMode = (() => { try { return localStorage.getItem('sortMode') || 'name'; } catch (_) { return 'name'; } })();
 
 // Close the active socket without triggering the auto-reconnect path.
 function closeWsIntentionally() {
@@ -476,11 +478,50 @@ function updateProgramsDisplay(programs) {
     }
   });
 
+  applyCardOrder();
+
   // Apply search filter
   filterPrograms();
 
   // Update stats
   updateStats(programs);
+}
+
+function sortPrograms(list) {
+  const byName = (a, b) => (a.name || a.id).localeCompare(b.name || b.id, undefined, { sensitivity: 'base' });
+  return [...list].sort((a, b) =>
+    (b.pinned - a.pinned) ||
+    (sortMode === 'running' ? ((b.status === 'running') - (a.status === 'running')) : 0) ||
+    byName(a, b));
+}
+
+// Put the cards in sort order, moving them only when the order really
+// changed: moving a card would steal focus from, say, its log search box.
+function applyCardOrder() {
+  const desired = sortPrograms(currentPrograms).map(p => p.id);
+  const cards = Array.from(programsGrid.querySelectorAll('.program-card'));
+  const current = cards.map(c => c.getAttribute('data-program-id'));
+  if (desired.join('\n') === current.join('\n')) return;
+  const byId = new Map(cards.map(c => [c.getAttribute('data-program-id'), c]));
+  for (const id of desired) {
+    const card = byId.get(id);
+    if (card) programsGrid.appendChild(card);
+  }
+}
+
+async function setPinned(id, pinned) {
+  try {
+    const res = await api(`/api/programs/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned })
+    });
+    const result = await res.json();
+    if (!result.success) throw new Error(result.error || 'Save failed');
+    fetchPrograms();
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(`Couldn't ${pinned ? 'pin' : 'unpin'}: ${err.message}`, 'error');
+  }
 }
 
 // Filter programs based on search query
@@ -556,6 +597,10 @@ function createProgramCard(program) {
   const btnEdit = card.querySelector('.btn-edit');
   const btnDelete = card.querySelector('.btn-delete');
 
+  card.querySelector('.pin-toggle').addEventListener('click', () => {
+    const current = currentPrograms.find(p => p.id === program.id) || program;
+    setPinned(program.id, !current.pinned);
+  });
   btnStart.addEventListener('click', () => startProgram(program.id, btnStart));
   btnStop.addEventListener('click', () => stopProgram(program.id, btnStop));
   btnRestart.addEventListener('click', () => restartProgram(program.id, btnRestart));
@@ -675,6 +720,13 @@ function updateProgramCard(card, program) {
   card.querySelector('.program-path').textContent = program.path || '';
   card.querySelector('.program-path-row').classList.toggle('hidden', !program.path);
   card.querySelector('.program-pid').textContent = program.pid || 'N/A';
+  const pin = card.querySelector('.pin-toggle');
+  pin.textContent = program.pinned ? '★' : '☆';
+  pin.classList.toggle('pinned', Boolean(program.pinned));
+  pin.title = program.pinned ? 'Unpin' : 'Pin to the top';
+  const note = card.querySelector('.program-note');
+  note.textContent = program.note || '';
+  note.classList.toggle('hidden', !program.note);
   card.querySelector('.program-pid-row').classList.toggle('hidden', !program.pid);
 
   // Handle uptime display
@@ -1295,6 +1347,7 @@ function openModal(program = null) {
     programPathInput.value = program.path || '';
     programUrlInput.value = program.url || '';
     document.getElementById('programHealthPath').value = program.healthPath || '';
+    document.getElementById('programNote').value = program.note || '';
 
     // Load environment variables
     envVarsContainer.innerHTML = '';
@@ -1380,7 +1433,8 @@ async function saveProgram(e) {
     name,
     path,
     env,
-    healthPath: document.getElementById('programHealthPath').value.trim()
+    healthPath: document.getElementById('programHealthPath').value.trim(),
+    note: document.getElementById('programNote').value.trim()
   };
 
   if (url) {
@@ -1612,6 +1666,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const open = document.getElementById('bulkActions').classList.toggle('show-more');
     btnMoreActions.setAttribute('aria-expanded', String(open));
     btnMoreActions.textContent = open ? '× Less' : '⋯ More';
+  });
+
+  const sortSelect = document.getElementById('sortMode');
+  sortSelect.value = sortMode;
+  sortSelect.addEventListener('change', () => {
+    sortMode = sortSelect.value;
+    try { localStorage.setItem('sortMode', sortMode); } catch (_) { /* not remembered */ }
+    applyCardOrder();
   });
 
   // Tapping a stat filters the list to it.

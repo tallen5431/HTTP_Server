@@ -72,6 +72,10 @@
         </button>
       </div>
       <div class="search-bar">
+        <select id="sortMode" class="sort-select" title="Order of the programs (pinned ones always come first)" aria-label="Sort programs">
+          <option value="name">Sort: name</option>
+          <option value="running">Sort: running first</option>
+        </select>
         <input type="text" id="searchInput" placeholder="Search programs... (Ctrl+F)" class="search-input">
         <button class="btn-clear-search hidden" id="btnClearSearch" title="Clear search">✕</button>
       </div>
@@ -101,9 +105,11 @@
   <template id="programCardTemplate">
     <div class="program-card">
       <div class="program-header">
+        <button class="pin-toggle" title="Pin to the top" aria-label="Pin to the top">☆</button>
         <h3 class="program-name"></h3>
         <span class="program-status badge"></span>
       </div>
+      <p class="program-note hidden"></p>
       <div class="program-info">
         <div class="info-row program-path-row">
           <span class="label">Path:</span>
@@ -239,6 +245,12 @@
             <label for="programUrl">URL (optional)</label>
             <input type="text" id="programUrl" class="form-input" placeholder="http://example.com or /path">
             <small>Manual URL override. Leave empty to auto-generate from PORT</small>
+          </div>
+
+          <div class="form-group">
+            <label for="programNote">Note (optional)</label>
+            <input type="text" id="programNote" class="form-input" maxlength="200" placeholder="e.g. Minecraft server, port 25565">
+            <small>Shown on the card</small>
           </div>
 
           <div class="form-group">

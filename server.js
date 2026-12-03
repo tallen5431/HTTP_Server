@@ -110,7 +110,9 @@ function mergeExistingProgramOverrides(newProgram, existingProgram) {
     'omitPortInUrl',
     'autostart',
     'restartOnCrash',
-    'healthPath'
+    'healthPath',
+    'pinned',
+    'note'
   ];
 
   for (const key of preserveWhenUnset) {
@@ -313,6 +315,9 @@ function backupConfigFile() {
 }
 
 
+// A short free-text note per program, shown on its card.
+const MAX_NOTE_LENGTH = 200;
+
 // Validate configuration
 function validateConfig(config) {
   if (!config.programs || !Array.isArray(config.programs)) {
@@ -355,8 +360,13 @@ function validateConfig(config) {
       delete program.healthPath;
     }
 
-    // Validate autostart / restartOnCrash if present (should be boolean)
-    for (const key of ['autostart', 'restartOnCrash']) {
+    if (program.note !== undefined && (typeof program.note !== 'string' || program.note.length > MAX_NOTE_LENGTH)) {
+      console.warn(`Program "${program.id}" has an invalid note (text up to ${MAX_NOTE_LENGTH} characters); this will be ignored.`);
+      delete program.note;
+    }
+
+    // Validate autostart / restartOnCrash / pinned if present (should be boolean)
+    for (const key of ['autostart', 'restartOnCrash', 'pinned']) {
       if (program[key] !== undefined && typeof program[key] !== 'boolean') {
         console.warn(`Program "${program.id}" has a non-boolean ${key}; this will be ignored.`);
         delete program[key];
@@ -672,6 +682,8 @@ function getProgramStatus(programId, config, urlContext = null) {
     restartOnCrash: Boolean(program.restartOnCrash),
     healthPath: program.healthPath || null,
     httpHealth,
+    pinned: Boolean(program.pinned),
+    note: program.note || '',
     restart: restartStatus(programId),
     url: generateProgramUrl(program, config, proc && proc.actualPort, urlContext),
     urls: generateProgramUrls(program, config, proc && proc.actualPort),
@@ -2978,6 +2990,18 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
     if (updates.env !== undefined) program.env = updates.env;
     // Allow toggling autostart from the UI.
     if (updates.autostart !== undefined) program.autostart = Boolean(updates.autostart);
+    if (updates.pinned !== undefined) {
+      if (updates.pinned) program.pinned = true;
+      else delete program.pinned;
+    }
+    if (updates.note !== undefined) {
+      const note = String(updates.note || '').trim();
+      if (note.length > MAX_NOTE_LENGTH) {
+        return res.status(400).json({ success: false, error: `Keep the note under ${MAX_NOTE_LENGTH} characters.` });
+      }
+      if (note) program.note = note;
+      else delete program.note;
+    }
     if (updates.healthPath !== undefined) {
       const hp = String(updates.healthPath || '').trim();
       if (hp && !isValidHealthPath(hp)) {
@@ -3058,6 +3082,14 @@ app.post('/api/programs', requireApiToken, (req, res) => {
     // Ensure env object exists
     if (!newProgram.env) {
       newProgram.env = {};
+    }
+    if (newProgram.note !== undefined) {
+      const note = String(newProgram.note || '').trim();
+      if (note.length > MAX_NOTE_LENGTH) {
+        return res.status(400).json({ success: false, error: `Keep the note under ${MAX_NOTE_LENGTH} characters.` });
+      }
+      if (note) newProgram.note = note;
+      else delete newProgram.note;
     }
     if (newProgram.healthPath !== undefined) {
       const hp = String(newProgram.healthPath || '').trim();

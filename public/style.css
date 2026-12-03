@@ -2587,3 +2587,71 @@ html.terminal-open body {
     flex: 1 1 auto;
   }
 }
+
+/* Pin, note, sort */
+.program-header {
+  gap: 8px;
+}
+
+.program-header .program-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.pin-toggle {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  font-size: 1.25rem;
+  line-height: 1;
+  color: #b0bec5;
+  cursor: pointer;
+  padding: 2px;
+}
+
+.pin-toggle:hover {
+  color: #f9a825;
+}
+
+.pin-toggle.pinned {
+  color: #f9a825;
+}
+
+.program-note {
+  margin: -6px 0 10px;
+  color: #666;
+  font-size: 0.88rem;
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+
+.program-note.hidden {
+  display: none;
+}
+
+.search-bar {
+  gap: 8px;
+}
+
+.sort-select {
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border: 2px solid #ddd;
+  border-radius: 25px;
+  background: #fff;
+  font: inherit;
+  font-size: 0.85rem;
+  color: #444;
+  cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  .sort-select {
+    font-size: 16px; /* below 16px iOS zooms the page on focus */
+    padding: 6px 8px;
+  }
+}
+
+.search-bar {
+  max-width: 540px;
+}
