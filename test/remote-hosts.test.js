@@ -240,6 +240,15 @@ test('terminal: end to end over the WebSocket', async (t) => {
   t.after(manager.stop);
   const { port } = manager;
 
+  // First, while the device lookup is still cold: typing straight away must
+  // reach the session, not vanish during the lookup.
+  await t.test('input sent before the session starts is kept', { timeout: 10000 }, async () => {
+    const result = await openTerminal(port, { device: 'nPi' }, {
+      onOpen: (ws) => ws.send(JSON.stringify({ type: 'input', data: 'early\r' }))
+    });
+    assert.match(result.output, /GOT:early/);
+  });
+
   await t.test('device list comes from tailscale status', async () => {
     const res = await fetch(`http://127.0.0.1:${port}/api/remote-hosts`, {
       headers: { Authorization: `Bearer ${TOKEN}` }

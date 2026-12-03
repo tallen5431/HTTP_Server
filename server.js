@@ -2539,6 +2539,17 @@ async function startServer() {
     };
     if (!TERMINAL_POLICY.enabled) return fail(TERMINAL_POLICY.reason);
 
+    // Keystrokes can arrive while the device lookup below is still running
+    // (tap Connect, start typing). Hold them and hand them to the session once
+    // it exists, instead of dropping them. Capped, since nothing reads them yet.
+    const early = [];
+    let earlyBytes = 0;
+    const holdEarly = (raw, isBinary) => {
+      earlyBytes += raw.length;
+      if (earlyBytes <= 64 * 1024) early.push([raw, isBinary]);
+    };
+    ws.on('message', holdEarly);
+
     let originHost = null;
     try { originHost = new URL(req.headers.origin).host.toLowerCase(); } catch (_) { /* missing */ }
     if (!originHost || originHost !== String(req.headers.host || '').toLowerCase()) {
@@ -2567,7 +2578,7 @@ async function startServer() {
     if (ws.readyState !== WebSocket.OPEN) return;
 
     const ip = clientIp(req);
-    remoteHosts.startTerminalSession(ws, {
+    const session = remoteHosts.startTerminalSession(ws, {
       device,
       user,
       persist: query.get('persist') === '1',
@@ -2576,6 +2587,8 @@ async function startServer() {
       cols: query.get('cols'),
       log: (msg) => console.log(`[terminal] ${ip}: ${msg}`)
     });
+    ws.off('message', holdEarly);
+    if (session) early.forEach(([raw, isBinary]) => ws.emit('message', raw, isBinary));
   }
 
   server.listen(PORT, BIND_HOST, () => {

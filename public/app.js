@@ -1585,7 +1585,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Escape: Close modal or clear search
     if (e.key === 'Escape') {
-      if (!devicesModal.classList.contains('hidden')) {
+      if (document.querySelector('.card-menu:not(.hidden)')) {
+        closeCardMenus();
+      } else if (!devicesModal.classList.contains('hidden')) {
         closeDevicesModal();
       } else if (importModal && !importModal.classList.contains('hidden')) {
         closeImportModal();
