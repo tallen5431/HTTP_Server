@@ -12,9 +12,8 @@
 // comes from this file. Editing the list needs the same token as opening a
 // shell, so this adds no access a signed-in user doesn't already have.
 
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
+const { readJsonFile, writeJsonFile } = require('./json-file');
 
 const MAX_COMMANDS_PER_DEVICE = 20;
 const MAX_LABEL_LENGTH = 40;
@@ -58,14 +57,8 @@ function normalizeCommandList(list) {
 // { deviceId: [{ id, label, command }] }. A missing or unreadable file is an
 // empty store rather than an error, so a hand-edit typo can't break the UI.
 function loadQuickCommands(file) {
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (_) {
-    return {};
-  }
+  const raw = readJsonFile(file, {});
   const store = {};
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return store;
   for (const [deviceId, list] of Object.entries(raw)) {
     if (!isValidDeviceId(deviceId)) continue;
     try {
@@ -76,24 +69,13 @@ function loadQuickCommands(file) {
   return store;
 }
 
-// Write via a temp file and rename so a crash mid-write never leaves half a
-// file, with owner-only permissions because commands can contain passwords.
-function saveQuickCommands(file, store) {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch (_) { /* best effort */ }
-}
-
 function setDeviceCommands(file, deviceId, list) {
   if (!isValidDeviceId(deviceId)) throw new Error('Invalid device.');
   const commands = normalizeCommandList(list);
   const store = loadQuickCommands(file);
   if (commands.length) store[deviceId] = commands;
   else delete store[deviceId];
-  saveQuickCommands(file, store);
+  writeJsonFile(file, store);
   return commands;
 }
 

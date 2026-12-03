@@ -172,6 +172,8 @@ async function startManager() {
   // Stands in for ssh: shows its arguments and terminal size, then echoes a line.
   fs.writeFileSync(path.join(bin, 'ssh'), [
     '#!/bin/sh',
+    // Health checks end in "sh -s": log the options and run the script here.
+    `case "$*" in *" sh -s") echo "$*" >> "${path.join(dir, 'health-args.log')}"; exec sh -s;; esac`,
     'echo "ARGS:$*"',
     'echo "SIZE:$(stty size)"',
     'read line',
@@ -195,7 +197,8 @@ async function startManager() {
       CONFIG_FILE: configFile,
       PROJECTS_DIR: path.join(dir, 'projects'),
       MANAGER_LOG_DIR: path.join(dir, 'logs'),
-      MANAGER_QUICK_COMMANDS_FILE: path.join(dir, 'quick-commands.json')
+      MANAGER_QUICK_COMMANDS_FILE: path.join(dir, 'quick-commands.json'),
+      MANAGER_DEVICE_SETTINGS_FILE: path.join(dir, 'device-settings.json')
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -210,6 +213,7 @@ async function startManager() {
   });
   return {
     port,
+    healthArgs: () => { try { return fs.readFileSync(path.join(dir, 'health-args.log'), 'utf8'); } catch (_) { return ''; } },
     stop: () => { child.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); }
   };
 }
@@ -354,6 +358,39 @@ test('terminal: end to end over the WebSocket', async (t) => {
     const result = await openTerminal(port, { device: 'nPi' }, { token: 'wrong' });
     assert.strictEqual(result.closeCode, 1008);
     assert.strictEqual(result.output, '');
+  });
+
+  await t.test('device settings are stored on the manager and listed', async () => {
+    const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+    const put = await fetch(`http://127.0.0.1:${port}/api/remote-hosts/nPi/settings`, {
+      method: 'PUT', headers: auth, body: JSON.stringify({ user: 'pi', persist: true })
+    });
+    assert.strictEqual(put.status, 200);
+    const bad = await fetch(`http://127.0.0.1:${port}/api/remote-hosts/nPi/settings`, {
+      method: 'PUT', headers: auth, body: JSON.stringify({ user: '-oProxyCommand=sh' })
+    });
+    assert.strictEqual(bad.status, 400);
+    const list = await (await fetch(`http://127.0.0.1:${port}/api/remote-hosts`, { headers: auth })).json();
+    assert.deepStrictEqual(list.settings, { nPi: { user: 'pi', persist: true } });
+  });
+
+  await t.test('health: this machine locally, others over non-interactive ssh with the saved login', async () => {
+    const get = (id, q = '') => fetch(`http://127.0.0.1:${port}/api/remote-hosts/${id}/health${q}`, {
+      headers: { Authorization: `Bearer ${TOKEN}` }
+    }).then(r => r.json());
+    const self = await get('nSelf');
+    assert.strictEqual(self.ok, true);
+    assert.ok(self.health.disks.length >= 1);
+    assert.strictEqual(manager.healthArgs(), '', 'no ssh for this machine');
+
+    const pi = await get('nPi', '?fresh=1');
+    assert.strictEqual(pi.ok, true, JSON.stringify(pi));
+    assert.match(manager.healthArgs(), /^-o BatchMode=yes .*-l pi -- 100\.64\.0\.2 sh -s$/m);
+
+    assert.deepStrictEqual(await get('nPhone'), { ok: false, error: 'No SSH on phones and tablets.' });
+    assert.strictEqual((await fetch(`http://127.0.0.1:${port}/api/remote-hosts/nNope/health`, {
+      headers: { Authorization: `Bearer ${TOKEN}` }
+    })).status, 404);
   });
 
   await t.test('serves only the whitelisted vendor files', async () => {

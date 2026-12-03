@@ -18,3 +18,5 @@ http-server-manager.env
 *~
 # Saved terminal quick commands; may contain passwords (see remote-hosts/quick-commands.js).
 quick-commands.json
+# Per-device SSH login names / keep-session (see remote-hosts/device-settings.js).
+device-settings.json

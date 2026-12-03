@@ -10,6 +10,8 @@ const express = require('express');
 const WebSocket = require('ws');
 const remoteHosts = require('./remote-hosts');
 const quickCommands = require('./remote-hosts/quick-commands');
+const deviceSettings = require('./remote-hosts/device-settings');
+const deviceHealth = require('./remote-hosts/health');
 const { planRestart } = require('./restart-policy');
 const { createNotifier } = require('./notify');
 const { findPortListener } = require('./port-check');
@@ -64,6 +66,10 @@ const notifier = createNotifier({
 // commands can include passwords. See remote-hosts/quick-commands.js.
 const QUICK_COMMANDS_FILE = process.env.MANAGER_QUICK_COMMANDS_FILE ||
   path.resolve(__dirname, 'quick-commands.json');
+// Per-device SSH login name / keep-session, shared by all your browsers and
+// used by background health checks. See remote-hosts/device-settings.js.
+const DEVICE_SETTINGS_FILE = process.env.MANAGER_DEVICE_SETTINGS_FILE ||
+  path.resolve(__dirname, 'device-settings.json');
 
 const ALLOWED_HOSTS = new Set(
   String(process.env.MANAGER_ALLOWED_HOSTS || '')
@@ -1239,10 +1245,42 @@ app.get('/api/remote-hosts', async (req, res) => {
   const terminal = { enabled: TERMINAL_POLICY.enabled, reason: TERMINAL_POLICY.reason };
   try {
     const devices = await remoteHosts.listTailscaleDevices({ fresh: req.query.refresh === '1' });
-    res.json({ terminal, devices, error: null });
+    res.json({ terminal, devices, settings: deviceSettings.loadDeviceSettings(DEVICE_SETTINGS_FILE), error: null });
   } catch (err) {
-    res.json({ terminal, devices: [], error: err.message });
+    res.json({ terminal, devices: [], settings: {}, error: err.message });
   }
+});
+
+// Save a device's login name / keep-session. Body: { user?, persist? }.
+app.put('/api/remote-hosts/:id/settings', (req, res) => {
+  try {
+    const saved = deviceSettings.setDeviceSettings(DEVICE_SETTINGS_FILE, req.params.id, req.body || {});
+    res.json({ success: true, settings: saved });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Phones and tablets are on the tailnet but don't run an SSH server.
+const NO_SSH_OS = new Set(['android', 'ios', 'ipados']);
+
+// Disk, memory, temperature, updates, reboot-needed for one device (see
+// remote-hosts/health.js). Needs the terminal to be enabled (the access
+// token), since it runs ssh as the manager's user. `?fresh=1` skips the
+// 2-minute cache.
+app.get('/api/remote-hosts/:id/health', async (req, res) => {
+  if (!TERMINAL_POLICY.enabled) return res.status(403).json({ ok: false, error: TERMINAL_POLICY.reason });
+  let device;
+  try {
+    device = (await remoteHosts.listTailscaleDevices()).find(d => d.id === req.params.id);
+  } catch (err) {
+    return res.status(503).json({ ok: false, error: err.message });
+  }
+  if (!device) return res.status(404).json({ ok: false, error: 'That device is not on this tailnet.' });
+  if (NO_SSH_OS.has(String(device.os).toLowerCase())) return res.json({ ok: false, error: 'No SSH on phones and tablets.' });
+  if (!device.online) return res.json({ ok: false, error: 'Offline.' });
+  const user = (deviceSettings.loadDeviceSettings(DEVICE_SETTINGS_FILE)[device.id] || {}).user || '';
+  res.json(await deviceHealth.checkDeviceHealth(device, { user, fresh: req.query.fresh === '1' }));
 });
 
 // Quick commands: { deviceId: [{ id, label, command }] }. Only served when the
@@ -2542,6 +2580,35 @@ app.post('/api/manager/update', requireApiToken, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Background device monitoring: disk filling up, reboot needed
+// ---------------------------------------------------------------------------
+// Every 15 minutes, check this machine (locally, always) and any device with a
+// saved login name (over ssh, when the terminal is enabled), and notify when a
+// writable filesystem passes DISK_ALERT_PCT or a reboot becomes needed. Each
+// alert fires once until the condition clears (disk back under DISK_CLEAR_PCT).
+const monitorState = new Map(); // which alerts are currently raised (see health.healthAlerts)
+
+async function monitorDevices() {
+  let devices = [];
+  try { devices = await remoteHosts.listTailscaleDevices(); } catch (_) { /* no Tailscale: this machine only */ }
+  const self = devices.find(d => d.self) || { id: 'local', name: require('os').hostname(), self: true, online: true };
+  const settings = deviceSettings.loadDeviceSettings(DEVICE_SETTINGS_FILE);
+  const targets = [self];
+  if (TERMINAL_POLICY.enabled) {
+    for (const d of devices) {
+      if (!d.self && d.online && settings[d.id] && settings[d.id].user && !NO_SSH_OS.has(String(d.os).toLowerCase())) targets.push(d);
+    }
+  }
+  for (const device of targets) {
+    const user = (settings[device.id] || {}).user || '';
+    const result = await deviceHealth.checkDeviceHealth(device, { user, fresh: true }).catch(() => null);
+    if (result && result.ok) {
+      for (const alert of deviceHealth.healthAlerts(monitorState, device, result.health)) notifier.notify(alert);
+    }
+  }
+}
+
 // Look for updates every 6 hours (and once shortly after starting), and send
 // one low-priority notification per new version found.
 async function backgroundUpdateCheck() {
@@ -3028,6 +3095,11 @@ async function startServer() {
         tags: ['white_check_mark']
       });
     }).catch(() => {});
+
+    const firstMonitor = setTimeout(() => monitorDevices().catch(() => {}), 2 * 60 * 1000);
+    const monitorTimer = setInterval(() => monitorDevices().catch(() => {}), 15 * 60 * 1000);
+    if (firstMonitor.unref) firstMonitor.unref();
+    if (monitorTimer.unref) monitorTimer.unref();
 
     const firstCheck = setTimeout(backgroundUpdateCheck, 60 * 1000);
     const updateTimer = setInterval(backgroundUpdateCheck, 6 * 60 * 60 * 1000);

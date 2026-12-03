@@ -71,20 +71,60 @@ function writePref(key, value) {
   } catch (_) { /* storage unavailable */ }
 }
 
-// The SSH login name per device. Stored as a plain string by the first version.
-function savedSshUser(deviceId) {
+// Login name and keep-session per device live on the manager (so every browser
+// and the background health checks share them), with this browser's copy as a
+// fallback. Earlier versions kept them only here; loadDevices() moves those up.
+let deviceSettingsById = {};
+const pendingSettingSaves = new Map(); // deviceId -> timer
+
+function localSshUser(deviceId) {
   try { return localStorage.getItem(`sshUser:${deviceId}`) || ''; } catch (_) { return ''; }
 }
 
-function saveSshUser(deviceId, user) {
+function savedSshUser(deviceId) {
+  const server = deviceSettingsById[deviceId];
+  return server && server.user !== undefined ? server.user : localSshUser(deviceId);
+}
+
+function savedPersist(deviceId) {
+  const server = deviceSettingsById[deviceId];
+  return server ? server.persist === true : readPref(`sshPersist:${deviceId}`, false) === true;
+}
+
+async function sendDeviceSettings(deviceId, user, persist) {
+  try {
+    const res = await api(`/api/remote-hosts/${encodeURIComponent(deviceId)}/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user, persist })
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    deviceSettingsById[deviceId] = { user: body.settings.user || '', persist: body.settings.persist === true };
+    return true;
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(`Couldn't save settings: ${err.message}`, 'error');
+    return false;
+  }
+}
+
+// Saves locally right away and to the manager after a short pause in typing
+// (or at once with `now`, e.g. when connecting).
+function saveDeviceSettings(deviceId, user, persist, { now = false, onSaved } = {}) {
   try {
     if (user) localStorage.setItem(`sshUser:${deviceId}`, user);
     else localStorage.removeItem(`sshUser:${deviceId}`);
   } catch (_) { /* storage unavailable */ }
+  writePref(`sshPersist:${deviceId}`, persist ? true : null);
+  deviceSettingsById[deviceId] = { user, persist };
+  clearTimeout(pendingSettingSaves.get(deviceId));
+  const send = () => {
+    pendingSettingSaves.delete(deviceId);
+    sendDeviceSettings(deviceId, user, persist).then(ok => { if (ok && onSaved) onSaved(); });
+  };
+  if (now) send();
+  else pendingSettingSaves.set(deviceId, setTimeout(send, 700));
 }
-
-const savedPersist = (deviceId) => readPref(`sshPersist:${deviceId}`, false) === true;
-const savePersist = (deviceId, on) => writePref(`sshPersist:${deviceId}`, on ? true : null);
 const defaultFontSize = () => (window.innerWidth < 640 ? 12 : 14);
 const savedFontSize = (deviceId) => readPref(`termFont:${deviceId}`, defaultFontSize());
 
@@ -143,6 +183,8 @@ async function loadDevices(fresh) {
     ]);
     data = await hostsRes.json();
     quickCommandsByDevice = commandsRes.ok ? await commandsRes.json() : {};
+    deviceSettingsById = Object.fromEntries(Object.entries(data.settings || {})
+      .map(([id, v]) => [id, { user: v.user || '', persist: v.persist === true }]));
   } catch (err) {
     loading.textContent = `Could not load devices: ${err.message}`;
     return;
@@ -166,7 +208,79 @@ async function loadDevices(fresh) {
     list.appendChild(empty);
     return;
   }
-  currentDevices.forEach(device => list.appendChild(renderDeviceRow(device)));
+  // Move login names this browser saved before they lived on the manager.
+  for (const device of currentDevices) {
+    const local = localSshUser(device.id);
+    if (local && !deviceSettingsById[device.id]) {
+      saveDeviceSettings(device.id, local, readPref(`sshPersist:${device.id}`, false) === true, { now: true });
+    }
+  }
+  currentDevices.forEach(device => list.appendChild(renderDeviceRow(device, { freshHealth: fresh })));
+}
+
+// ---------------------------------------------------------------------------
+// Device health line (server side: remote-hosts/health.js)
+// ---------------------------------------------------------------------------
+function formatKb(kb) {
+  if (!Number.isFinite(kb)) return '?';
+  const gb = kb / (1024 * 1024);
+  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(kb / 1024)} MB`;
+}
+
+function formatDuration(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  if (d) return `${d}d ${h}h`;
+  const m = Math.floor((sec % 3600) / 60);
+  return h ? `${h}h ${m}m` : `${m}m`;
+}
+
+// '' / 'warn' / 'bad' by thresholds.
+const level = (value, warnAt, badAt) => (value >= badAt ? 'bad' : value >= warnAt ? 'warn' : '');
+
+function renderHealth(el, result) {
+  el.textContent = '';
+  el.className = 'device-health';
+  if (!result || !result.ok) {
+    el.classList.add('device-health-error');
+    el.textContent = (result && result.error) || 'Health unavailable.';
+    return;
+  }
+  const h = result.health;
+  const chip = (text, kind = '', title = '') => {
+    const c = document.createElement('span');
+    c.className = `health-chip ${kind}`;
+    c.textContent = text;
+    if (title) c.title = title;
+    el.appendChild(c);
+  };
+  const writable = (h.disks || []).filter(d => !d.readOnly);
+  if (writable.length) {
+    const d = writable[0]; // fullest
+    chip(`Disk ${d.usePct}%`, level(d.usePct, 80, 90),
+      writable.map(x => `${x.mount}: ${x.usePct}% used, ${formatKb(x.availKb)} free`).join('\n'));
+  }
+  if (h.memUsedPct !== undefined) chip(`Mem ${h.memUsedPct}%`, level(h.memUsedPct, 85, 95), `${formatKb(h.memAvailKb)} available of ${formatKb(h.memTotalKb)}`);
+  if (h.tempC !== undefined && h.tempC !== null) chip(`${Math.round(h.tempC)}°C`, level(h.tempC, 70, 80));
+  if (h.load1 !== undefined && h.load1 !== null && h.cpus) chip(`Load ${h.load1}`, level(h.load1 / h.cpus, 0.9, 1.5), `${h.cpus} CPU cores`);
+  if (h.uptimeSec !== undefined && h.uptimeSec !== null) chip(`Up ${formatDuration(h.uptimeSec)}`);
+  if (h.rebootRequired) chip('Reboot needed', 'warn', 'Installed updates need a restart');
+  if (h.updates && h.updates.total) {
+    const sec = h.updates.security;
+    chip(`${h.updates.total} update${h.updates.total === 1 ? '' : 's'}${sec ? ` (${sec} security)` : ''}`, sec ? 'bad' : '');
+  }
+  if (!el.childNodes.length) el.textContent = 'No health details reported.';
+}
+
+async function loadDeviceHealth(device, el, { fresh = false } = {}) {
+  el.className = 'device-health device-health-pending';
+  el.textContent = 'Checking health…';
+  try {
+    const res = await api(`/api/remote-hosts/${encodeURIComponent(device.id)}/health${fresh ? '?fresh=1' : ''}`);
+    renderHealth(el, await res.json());
+  } catch (err) {
+    if (err.message !== 'Unauthorized') renderHealth(el, { ok: false, error: `Health unavailable: ${err.message}` });
+  }
 }
 
 // One-tap reconnects to the devices used most recently on this browser.
@@ -237,7 +351,7 @@ function connectionSummary(user, persist) {
 // A compact row: name, address and a Connect button. The login name and "Keep
 // session" sit behind the ⚙ button, since they're set once per device and then
 // remembered (shown as a summary line under the address).
-function renderDeviceRow(device) {
+function renderDeviceRow(device, { freshHealth = false } = {}) {
   const row = document.createElement('div');
   row.className = 'device-row';
   const sshCapable = !NO_SSH_OS.has(String(device.os).toLowerCase());
@@ -279,7 +393,9 @@ function renderDeviceRow(device) {
 
   const summary = document.createElement('div');
   summary.className = 'device-summary';
-  info.append(title, meta, summary);
+  const health = document.createElement('div');
+  health.className = 'device-health hidden';
+  info.append(title, meta, summary, health);
   main.appendChild(info);
   row.appendChild(main);
 
@@ -316,13 +432,20 @@ function renderDeviceRow(device) {
     summary.textContent = connectionSummary(user.value.trim(), keepBox.checked);
   };
   updateSummary();
-  const save = () => {
-    saveSshUser(device.id, user.value.trim());
-    savePersist(device.id, keepBox.checked);
+  const canCheckHealth = terminalEnabled && device.online;
+  if (canCheckHealth) loadDeviceHealth(device, health, { fresh: freshHealth });
+  const save = ({ now = false } = {}) => {
+    const login = user.value.trim();
+    // A changed login name changes what the health check can reach.
+    const loginChanged = login !== savedSshUser(device.id);
+    saveDeviceSettings(device.id, login, keepBox.checked, {
+      now,
+      onSaved: loginChanged && canCheckHealth && !device.self ? () => loadDeviceHealth(device, health, { fresh: true }) : null
+    });
     updateSummary();
   };
-  user.addEventListener('input', save);
-  keepBox.addEventListener('change', save);
+  user.addEventListener('input', () => save());
+  keepBox.addEventListener('change', () => save());
 
   const options = document.createElement('div');
   options.className = 'device-options hidden';
@@ -347,7 +470,7 @@ function renderDeviceRow(device) {
   if (!device.online) connect.title = 'Device is offline';
   const go = () => {
     if (connect.disabled) return;
-    save();
+    save({ now: true });
     closeDevicesModal();
     openTerminal({ device, user: user.value.trim(), persist: keepBox.checked });
   };
@@ -376,7 +499,7 @@ function renderDeviceRow(device) {
       btn.title = cmd.command;
       btn.disabled = connect.disabled;
       btn.addEventListener('click', () => {
-        save();
+        save({ now: true });
         closeDevicesModal();
         openTerminal({ device, user: user.value.trim(), persist: false, command: cmd });
       });

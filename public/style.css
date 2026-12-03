@@ -2424,3 +2424,46 @@ html.terminal-open body {
   font-size: 0.88rem;
   color: #333;
 }
+
+/* Device health line in the Devices list */
+.device-health {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+}
+
+.device-health.hidden {
+  display: none;
+}
+
+.device-health-pending,
+.device-health-error {
+  display: block;
+  color: #888;
+  font-size: 0.8rem;
+}
+
+.device-health-error {
+  color: #9a6b00;
+}
+
+.health-chip {
+  padding: 2px 7px;
+  border-radius: 10px;
+  background: #eef1f4;
+  color: #455a64;
+  white-space: nowrap;
+}
+
+.health-chip.warn {
+  background: #fff3cd;
+  color: #8a5a00;
+}
+
+.health-chip.bad {
+  background: #fde2e1;
+  color: #b71c1c;
+  font-weight: 600;
+}

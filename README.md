@@ -301,6 +301,19 @@ On a phone:
 - **Recent** at the top of the Devices list reconnects to your last few devices
   in one tap.
 
+**Device health:** each online device's row shows disk, memory, temperature,
+load and uptime, plus **Reboot needed** and pending updates (with the security
+count on Ubuntu). The manager runs one fixed, read-only script: directly for
+this machine, over ssh for the others. That ssh is non-interactive, so it never
+waits on a password or accepts an unknown host key by itself; a device that
+needs either says so instead. Every 15 minutes the manager also checks this
+machine and every device with a saved login name, and notifies you when a disk
+passes 90% full (and again once it's back under 85%) or a reboot becomes
+needed. Read-only filesystems are shown but never alerted on.
+
+**Login names and Keep session** are saved on the manager, so every browser
+you use, and the background checks, share them.
+
 **Quick commands:** under a device's **⚙**, save commands you run often, such as
 `mcrcon -H 127.0.0.1 -P 25575 -p <password>` for a Minecraft RCON console. Each
 one becomes a **▶** button on that device's row; tapping it opens the terminal
@@ -516,6 +529,8 @@ You can configure the server using these environment variables:
 - `MANAGER_NTFY_URL` / `MANAGER_NTFY_TOKEN`: ntfy topic URL (and optional token)
   for crash notifications. See [Restart on crash and notifications](#restart-on-crash-and-notifications)
 - `MANAGER_DISCORD_WEBHOOK`: Discord webhook URL for crash notifications
+- `MANAGER_DEVICE_SETTINGS_FILE`: Where per-device login names are stored
+  (default: `device-settings.json` next to the install)
 - `MANAGER_LOG_DIR`: Where per-program logs are mirrored to disk (default: `logs/`)
 - `TAILSCALE_HOSTNAME` / `TS_CERT_DOMAIN`: Tailscale MagicDNS hostname for HTTPS
   program URLs when the `tailscale` CLI isn't available to the manager
@@ -594,6 +609,8 @@ endpoint below requires the `Authorization: Bearer` header** — only
 
 **Remote Hosts:**
 - `GET /api/remote-hosts` - Devices on this machine's tailnet and whether the SSH terminal is enabled (`?refresh=1` skips the 10 s cache)
+- `PUT /api/remote-hosts/:id/settings` - Save a device's login name / keep-session. Body: `{ "user"?, "persist"? }`
+- `GET /api/remote-hosts/:id/health` - Disk, memory, temperature, load, uptime, updates and reboot-needed for a device (`?fresh=1` skips the 2-minute cache)
 - `GET /api/quick-commands` - Saved quick commands, `{ "<node id>": [{ "id", "label", "command" }] }`
 - `PUT /api/quick-commands/:deviceId` - Replace a device's quick commands. Body: `{ "commands": [{ "id"?, "label", "command" }] }`
 - `WS /ws/terminal?device=<node id>&user=<optional>&persist=1&command=<quick command id>&rows=&cols=` - SSH terminal to a device (requires the token and a same-origin page)
