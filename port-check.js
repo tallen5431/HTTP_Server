@@ -71,4 +71,15 @@ function findPortListener(port, { procRoot = '/proc' } = {}) {
   return { pid: null, command: null, pgrp: null };
 }
 
-module.exports = { findPortListener, listeningInodes, processGroupFromStat };
+// Cheap "is anything listening on this port, on any address?" for the health
+// probe that runs every few seconds: reads only the socket tables, no /proc
+// scan for the owner. undefined when /proc isn't available.
+function isPortListening(port, { procRoot = '/proc' } = {}) {
+  port = Number(port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  const tables = ['net/tcp', 'net/tcp6'].map(t => readOr(path.join(procRoot, t)));
+  if (tables.every(t => t === null)) return undefined;
+  return tables.some(t => t && listeningInodes(t, port).length > 0);
+}
+
+module.exports = { findPortListener, isPortListening, listeningInodes, processGroupFromStat };

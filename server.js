@@ -14,7 +14,7 @@ const deviceSettings = require('./remote-hosts/device-settings');
 const deviceHealth = require('./remote-hosts/health');
 const { planRestart } = require('./restart-policy');
 const { createNotifier } = require('./notify');
-const { findPortListener } = require('./port-check');
+const { findPortListener, isPortListening } = require('./port-check');
 const { createUpdater, run: runCommand } = require('./self-update');
 
 // Configuration
@@ -56,7 +56,7 @@ const TERMINAL_POLICY = remoteHosts.terminalPolicy({
 });
 
 // Optional phone notifications (ntfy and/or Discord). See notify.js.
-const notifier = createNotifier({
+let notifier = createNotifier({
   ntfyUrl: process.env.MANAGER_NTFY_URL || '',
   ntfyToken: process.env.MANAGER_NTFY_TOKEN || '',
   discordWebhook: process.env.MANAGER_DISCORD_WEBHOOK || ''
@@ -884,10 +884,46 @@ async function probeAndUpdate(programId) {
     proc.reachable = null;
     return;
   }
-  const ok = await probePort(port);
+  // Any address counts: a program bound only to its Tailscale or LAN IP is
+  // listening too, though a connect to 127.0.0.1 would say it isn't.
+  const listening = isPortListening(port);
+  const ok = listening === undefined ? await probePort(port) : listening;
   const changed = proc.reachable !== ok;
   proc.reachable = ok;
   if (changed) scheduleBroadcast();
+  trackNotAnswering(programId, proc, program, port, ok);
+}
+
+// A running program that hasn't accepted connections on its port for
+// NOT_ANSWERING_ALERT_MS (it never started listening, or it stopped while the
+// process stayed up) gets one notification per episode, and an all-clear when
+// it answers again.
+const NOT_ANSWERING_ALERT_MS = 5 * 60 * 1000;
+
+function trackNotAnswering(programId, proc, program, port, ok) {
+  const name = (program && program.name) || programId;
+  if (ok) {
+    proc.everReachable = true;
+    proc.unreachableSince = null;
+    if (proc.notAnsweringAlerted) {
+      proc.notAnsweringAlerted = false;
+      notifier.notify({ title: `${name} is answering again`, message: `Port ${port} is accepting connections.`, priority: 'low', tags: ['white_check_mark'] });
+    }
+    return;
+  }
+  if (!proc.unreachableSince) proc.unreachableSince = proc.everReachable ? Date.now() : (proc.spawnDate || Date.now());
+  if (proc.notAnsweringAlerted || Date.now() - proc.unreachableSince < NOT_ANSWERING_ALERT_MS) return;
+  proc.notAnsweringAlerted = true;
+  const minutes = Math.round((Date.now() - proc.unreachableSince) / 60000);
+  appendProgramLog(programId, `[system] Not answering on port ${port} for ${minutes} min`);
+  notifier.notify({
+    title: `${name} isn't answering`,
+    message: proc.everReachable
+      ? `It stopped accepting connections on port ${port} ${minutes} min ago, but the process is still running. Check its logs.`
+      : `It's been running ${minutes} min, but nothing is listening on port ${port}. Check its logs.`,
+    priority: 'high',
+    tags: ['warning']
+  });
 }
 
 let healthProbeTimer = null;
@@ -1595,7 +1631,11 @@ async function startProgramWhenPortFree(programId, config, options) {
   const expectedPort = program && program.env && (program.env.PORT || program.env.port);
   if (expectedPort) {
     const deadline = Date.now() + 3000;
-    while (Date.now() < deadline && await probePort(expectedPort)) {
+    const stillTaken = async () => {
+      const listening = isPortListening(expectedPort);
+      return listening === undefined ? probePort(expectedPort) : listening;
+    };
+    while (Date.now() < deadline && await stillTaken()) {
       await new Promise(r => setTimeout(r, 200));
     }
   }
@@ -1761,6 +1801,7 @@ async function launchAutostart(config) {
   if (autostartPrograms.length === 0) return;
 
   console.log(`\n📦 Autostarting ${autostartPrograms.length} program(s)...`);
+  const failed = [];
   for (const program of autostartPrograms) {
     try {
       const result = await startProgramChecked(program.id, config);
@@ -1768,10 +1809,20 @@ async function launchAutostart(config) {
     } catch (err) {
       console.error(`  ✗ ${program.name} (${program.id}) failed to start: ${err.message}`);
       appendProgramLog(program.id, `[system] Autostart failed: ${err.message}`);
+      failed.push(`${program.name || program.id}: ${err.message}`);
     }
   }
   console.log();
   broadcastStatus();
+  // After a reboot nobody is watching the console: say what didn't come up.
+  if (failed.length) {
+    notifier.notify({
+      title: failed.length === 1 ? '1 program didn\'t autostart' : `${failed.length} programs didn't autostart`,
+      message: failed.join('\n'),
+      priority: 'high',
+      tags: ['warning']
+    });
+  }
 }
 
 // Browse a directory and return discovered projects (without modifying config)
@@ -3140,7 +3191,12 @@ if (require.main === module) {
 }
 
 // Exported for tests / external callers.
+// Tests swap in a recording notifier for logic that needs minutes of real time.
+function __setNotifierForTests(n) { notifier = n; }
+
 module.exports = {
+  trackNotAnswering,
+  __setNotifierForTests,
   runRediscovery,
   deriveRepoFolderName,
   validateGitUrl,

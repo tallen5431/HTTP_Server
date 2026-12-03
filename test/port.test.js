@@ -45,6 +45,17 @@ test('findPortListener: finds this process listening, nothing on a free port', {
   assert.strictEqual(findPortListener('not a port'), null);
 });
 
+test('isPortListening: any address counts, cheap table read only', { skip: !HAS_PROC }, async () => {
+  const { isPortListening } = require('../port-check');
+  const srv = http.createServer();
+  await new Promise(r => srv.listen(0, '0.0.0.0', r));
+  const { port } = srv.address();
+  assert.strictEqual(isPortListening(port), true);
+  await new Promise(r => srv.close(r));
+  assert.strictEqual(isPortListening(port), false);
+  assert.strictEqual(isPortListening(0), false);
+});
+
 // ---------------------------------------------------------------------------
 // End to end
 // ---------------------------------------------------------------------------

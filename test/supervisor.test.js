@@ -139,6 +139,9 @@ async function startEverything() {
     fs.writeFileSync(path.join(projects, id, 'Start.sh'), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
     return { id, name: id, path: path.join(projects, id), env: {}, restartOnCrash: id !== 'plain' };
   });
+  // Set to autostart, but its Start.sh is gone: the boot-time failure is reported.
+  fs.mkdirSync(path.join(projects, 'broken-auto'), { recursive: true });
+  programs.push({ id: 'broken-auto', name: 'broken-auto', path: path.join(projects, 'broken-auto'), env: {}, autostart: true });
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ programs }));
 
   // Stand-in for ntfy: records every notification.
@@ -210,7 +213,14 @@ test('restart on crash and notifications: end to end', async (t) => {
   await t.test('manager start is announced', async () => {
     const msg = await waitFor(() => received.find(m => /Server Manager started/.test(m.title)), 5000, 'startup ping');
     assert.strictEqual(msg.topic, 'test-topic');
-    assert.match(msg.message, /4 program\(s\)/);
+    assert.match(msg.message, /5 program\(s\), 1 set to autostart/);
+  });
+
+  await t.test('a program that fails to autostart is reported', async () => {
+    const msg = await waitFor(() => received.find(m => /didn't autostart/.test(m.title)), 5000, 'autostart ping');
+    assert.strictEqual(msg.title, "1 program didn't autostart");
+    assert.match(msg.message, /^broken-auto: Start\.sh not found/);
+    assert.strictEqual(msg.priority, 4);
   });
 
   await t.test('a crash schedules a restart and notifies; Stop cancels it', async () => {
@@ -277,4 +287,34 @@ test('restart on crash and notifications: end to end', async (t) => {
     assert.deepStrictEqual(received.slice(count), [], 'no crash notification for programs stopped on the way out');
     assert.doesNotMatch(env.output(), /restarting in/i);
   });
+});
+
+// ---------------------------------------------------------------------------
+// "Not answering" alerts (5 minutes of real time, so driven directly)
+// ---------------------------------------------------------------------------
+test('not answering: alert once after 5 min, all-clear when it answers, again if it stops', () => {
+  const server = require('../server.js');
+  const sent = [];
+  server.__setNotifierForTests({ channels: ['test'], notify: (m) => { sent.push(m); return Promise.resolve(); } });
+  const program = { id: 'web', name: 'Web App' };
+  const proc = { spawnDate: Date.now() - 6 * 60 * 1000 };
+
+  server.trackNotAnswering('web', proc, program, 8080, false);
+  assert.deepStrictEqual(sent.map(m => m.title), ["Web App isn't answering"]);
+  assert.match(sent[0].message, /running 6 min, but nothing is listening on port 8080/);
+  server.trackNotAnswering('web', proc, program, 8080, false);
+  assert.strictEqual(sent.length, 1, 'once per episode');
+
+  server.trackNotAnswering('web', proc, program, 8080, true);
+  assert.strictEqual(sent[1].title, 'Web App is answering again');
+
+  server.trackNotAnswering('web', proc, program, 8080, false);
+  assert.strictEqual(sent.length, 2, 'just stopped: not yet');
+  proc.unreachableSince = Date.now() - 5 * 60 * 1000;
+  server.trackNotAnswering('web', proc, program, 8080, false);
+  assert.match(sent[2].message, /stopped accepting connections on port 8080 5 min ago/);
+
+  const fresh = { spawnDate: Date.now() - 60 * 1000 };
+  server.trackNotAnswering('web', fresh, program, 8080, false);
+  assert.strictEqual(sent.length, 3, 'a program still starting up gets its 5 minutes');
 });

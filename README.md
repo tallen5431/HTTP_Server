@@ -223,6 +223,15 @@ MANAGER_NTFY_URL=https://ntfy.sh/your-long-random-topic
 MANAGER_DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
 ```
 
+You also get a notification when:
+
+- a program set to autostart didn't start after the manager (re)started, with
+  the reason;
+- a running program hasn't accepted connections on its port for 5 minutes
+  (it never started listening, or it stopped while the process stayed up),
+  and an all-clear when it answers again;
+- a disk passes 90% or a device needs a reboot (see Device health below).
+
 On public ntfy.sh anyone who knows the topic name can read it, so make it long
 and random (e.g. `openssl rand -hex 12`). Notifications carry the program name
 and exit code only, never log output. Restarting the service sends a
