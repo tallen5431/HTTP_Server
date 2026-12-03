@@ -388,3 +388,33 @@ test('started from a terminal: no self-restart that would leave the terminal; up
   assert.match(restart.body.error, /started from a terminal/);
   assert.strictEqual(child.exitCode, null, 'still running in its terminal');
 });
+
+test('no node_modules before the update: a failed install leaves none behind; backups never collide', async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  const modules = path.join(r.checkout, 'node_modules');
+  const install = async () => { fs.mkdirSync(path.join(modules, 'half-installed'), { recursive: true }); throw new Error('npm ci failed'); };
+  r.publish('package-lock.json', '{"lockfileVersion":3,"v":2}\n', 'deps v2');
+  await assert.rejects(createUpdater({ cwd: r.checkout, installDeps: install, smokeTest: async () => {} }).apply(), /was undone: npm ci failed/);
+  assert.ok(!fs.existsSync(modules), 'no partial node_modules');
+
+  // Two quick successful updates: the first's backup is renamed away at once,
+  // so the second's move-aside can't run into a delete still in progress.
+  fs.mkdirSync(path.join(modules, 'v1'), { recursive: true });
+  const ok = createUpdater({ cwd: r.checkout, installDeps: async () => { fs.mkdirSync(path.join(modules, 'new'), { recursive: true }); }, smokeTest: async () => {} });
+  await ok.apply();
+  assert.ok(!fs.existsSync(path.join(r.checkout, 'node_modules.before-update')), 'the backup name is free straight away');
+  r.publish('package-lock.json', '{"lockfileVersion":3,"v":3}\n', 'deps v3');
+  await ok.apply();
+  for (let i = 0; i < 40 && fs.readdirSync(r.checkout).some(f => f.startsWith('node_modules.before-update')); i++) await new Promise(res => setTimeout(res, 50));
+  assert.deepStrictEqual(fs.readdirSync(r.checkout).filter(f => f.startsWith('node_modules.')), [], 'all backups cleaned up');
+});
+
+test('switching to a branch the remote does not have says so (not "couldn\'t reach")', async (t) => {
+  const r = makeRepos();
+  t.after(r.cleanup);
+  const { updater } = updaterFor(r.checkout);
+  const st = await updater.status({ fetch: true, branch: 'no-such-branch' });
+  assert.strictEqual(st.canUpdate, false);
+  assert.strictEqual(st.reason, 'The git remote has no branch "no-such-branch".');
+});

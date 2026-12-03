@@ -27,10 +27,18 @@ const HEALTH_SCRIPT = [
   "[ -r /proc/meminfo ] && awk '/^MemTotal:/{print \"memtotal=\"$2} /^MemAvailable:/{print \"memavail=\"$2}' /proc/meminfo",
   // Real filesystems only; plain `df /` where -x isn't supported (busybox).
   // The variant is chosen up front: GNU df exits 1 when one mount can't be
-  // read but still lists the rest, so `a || b` would list '/' twice. Mount
-  // points can contain spaces: everything from field 6 on is the mount.
-  'if df -P -k -x tmpfs / >/dev/null 2>&1; then DF="df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs"; else DF="df -P -k /"; fi',
-  "$DF 2>/dev/null | awk 'NR>1 {m=$6; for (i=7; i<=NF; i++) m=m\" \"$i; print \"disk=\"m\"|\"$2\"|\"$4\"|\"$5}'",
+  // read but still lists the rest, so `a || b` would list '/' twice. The
+  // probes exclude a made-up type, so a tmpfs root still passes them.
+  // Mount points can contain spaces (even several in a row): with GNU df the
+  // mount is the last column, taken as the rest of the line after the three
+  // number columns; otherwise everything from field 6 on.
+  'X="-x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs"',
+  'if df -k --output=target -x zzfake / >/dev/null 2>&1; then',
+  "  df -k --output=size,avail,pcent,target $X 2>/dev/null | awk 'NR>1 {m=$0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ /, \"\", m); sub(/^ +/, \"\", m); print \"disk=\"m\"|\"$1\"|\"$2\"|\"$3}'",
+  'else',
+  '  if df -P -k -x zzfake / >/dev/null 2>&1; then DF="df -P -k $X"; else DF="df -P -k /"; fi',
+  "  $DF 2>/dev/null | awk 'NR>1 {m=$6; for (i=7; i<=NF; i++) m=m\" \"$i; print \"disk=\"m\"|\"$2\"|\"$4\"|\"$5}'",
+  'fi',
   // Read-only mounts are often full by design (images, bind mounts): never alert on them.
   "[ -r /proc/mounts ] && awk '$4 ~ /(^|,)ro(,|$)/ {print \"ro=\"$2}' /proc/mounts",
   't=0; for z in /sys/class/thermal/thermal_zone*/temp; do [ -r "$z" ] || continue; v=$(cat "$z" 2>/dev/null); ' +
@@ -187,7 +195,10 @@ async function checkDeviceHealth(device, { user = '', fresh = false, run = runSc
       : await run('ssh', healthSshArgs(device, user));
     const checkedAt = new Date().toISOString();
     if (code === 0 && !timedOut) return { ok: true, health: parseHealth(stdout), checkedAt };
-    if (device.self) return { ok: false, error: `Health check failed: ${String(stderr).trim().split('\n').pop() || `exit ${code}`}`, checkedAt };
+    if (device.self) {
+      const why = timedOut ? 'timed out' : (String(stderr).trim().split('\n').pop() || `exit ${code}`);
+      return { ok: false, error: `Health check failed: ${why}`, checkedAt };
+    }
     return { ok: false, error: explainSshFailure(stderr, timedOut), checkedAt };
   });
   cache.set(key, { at: Date.now(), result });

@@ -19,7 +19,7 @@ const { execFile } = require('child_process');
 
 const LOCKFILE = 'package-lock.json';
 
-function run(cmd, args, { cwd, timeout = 60000, env } = {}) {
+function run(cmd, args, { cwd, timeout = 60000, env, label } = {}) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, {
       cwd,
@@ -30,7 +30,7 @@ function run(cmd, args, { cwd, timeout = 60000, env } = {}) {
     }, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || stdout || err.message).trim().split('\n').slice(-3).join(' ');
-        const e = new Error(err.killed ? `${cmd} ${args[0]} timed out` : detail || err.message);
+        const e = new Error(err.killed ? `${label || `${cmd} ${args[0]}`} timed out` : detail || err.message);
         e.code = err.code;
         return reject(e);
       }
@@ -59,7 +59,7 @@ function npmInvocation(args) {
 
 function runNpm(args, { cwd, timeout }) {
   const { cmd, args: fullArgs, env } = npmInvocation(args);
-  return run(cmd, fullArgs, { cwd, timeout, env });
+  return run(cmd, fullArgs, { cwd, timeout, env, label: `npm ${args[0]}` });
 }
 
 // node_modules is moved aside before reinstalling, so a failed update can put
@@ -76,15 +76,21 @@ function moveAsideModules(cwd) {
   return true;
 }
 
-function restoreModules(cwd) {
-  const backup = path.join(cwd, MODULES_BACKUP);
+// `hadModules` false: there was no node_modules before, so a half-finished
+// install is removed rather than left behind.
+function restoreModules(cwd, hadModules = true) {
   fs.rmSync(path.join(cwd, MODULES), { recursive: true, force: true });
-  fs.renameSync(backup, path.join(cwd, MODULES));
+  if (hadModules) fs.renameSync(path.join(cwd, MODULES_BACKUP), path.join(cwd, MODULES));
 }
 
 function discardModulesBackup(cwd) {
-  // In the background: deleting thousands of files shouldn't hold up the restart.
-  fs.promises.rm(path.join(cwd, MODULES_BACKUP), { recursive: true, force: true }).catch(() => {});
+  // Renamed out of the way at once, then deleted in the background (thousands
+  // of files shouldn't hold up the restart): a later update's move-aside can
+  // never collide with a delete still in progress.
+  const backup = path.join(cwd, MODULES_BACKUP);
+  const doomed = `${backup}.old-${process.pid}-${Date.now()}`;
+  try { fs.renameSync(backup, doomed); } catch (_) { return; }
+  fs.promises.rm(doomed, { recursive: true, force: true }).catch(() => {});
 }
 
 function createUpdater({
@@ -146,7 +152,9 @@ function createUpdater({
         await git(['fetch', '--quiet', 'origin', `+refs/heads/${target}:refs/remotes/origin/${target}`], { timeout: 60000 });
         info.checkedAt = new Date().toISOString();
       } catch (err) {
-        info.fetchError = `Couldn't reach the git remote: ${err.message}`;
+        info.fetchError = /couldn't find remote ref/i.test(err.message)
+          ? `The git remote has no branch "${target}".`
+          : `Couldn't reach the git remote: ${err.message}`;
       }
     }
     const upstream = `origin/${target}`;
@@ -224,6 +232,7 @@ function createUpdater({
     const depsChanged = changed.includes('package.json') || changed.includes(LOCKFILE);
 
     let modulesMoved = false;
+    let installStarted = false;
     const rollback = async (why) => {
       log(`[update] ${why}; going back to ${from.slice(0, 7)}`);
       const problems = [];
@@ -233,8 +242,8 @@ function createUpdater({
       } catch (err) {
         problems.push(`putting the code back failed (${err.message}); run "git reset --hard ${from.slice(0, 7)}" in ${cwd}`);
       }
-      if (modulesMoved) {
-        try { restoreModules(cwd); } catch (err) {
+      if (installStarted) {
+        try { restoreModules(cwd, modulesMoved); } catch (err) {
           problems.push(`putting the packages back failed (${err.message}); run "npm ci --omit=dev" in ${cwd}`);
         }
       }
@@ -245,6 +254,7 @@ function createUpdater({
       if (depsChanged) {
         log('[update] Packages changed; running npm ci');
         modulesMoved = moveAsideModules(cwd);
+        installStarted = true;
         await installDeps();
       }
       await smokeTest();

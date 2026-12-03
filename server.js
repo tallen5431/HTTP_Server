@@ -164,6 +164,31 @@ const restartGaveUp = new Map();   // programId -> { crashes, time }
 // Set while the manager itself is going down, so the children it stops on the
 // way out aren't treated as crashes (and restarted, or reported).
 let managerShuttingDown = false;
+// At most one of update / restart / restore at a time. Claimed synchronously,
+// before any await, so two requests can never both get past the check.
+let maintenance = null; // null | 'update' | 'restart' | 'restore'
+const MAINTENANCE_BUSY = {
+  update: 'An update is running; the manager restarts by itself when it finishes.',
+  restart: 'The manager is restarting.',
+  restore: 'A backup is being restored; try again in a moment.'
+};
+function claimMaintenance(kind) {
+  if (maintenance || managerShuttingDown) return false;
+  maintenance = kind;
+  return true;
+}
+function releaseMaintenance(kind) {
+  if (maintenance === kind) maintenance = null;
+}
+function busyReason() {
+  return MAINTENANCE_BUSY[maintenance] || (managerShuttingDown ? MAINTENANCE_BUSY.restart : 'The manager is busy.');
+}
+// Is anything left of a program's process group (the bash leader may be gone
+// while an app it started without `exec` keeps running)?
+function processGroupAlive(pgid) {
+  if (!pgid) return false;
+  try { process.kill(-pgid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+}
 // Destination paths with an import/update in flight, so two concurrent imports of
 // the same folder can't race (one clone's failure-cleanup deleting the other's
 // fresh checkout, or colliding on git's index.lock).
@@ -1481,7 +1506,8 @@ async function settingsPayload() {
   const settings = settingsStore.loadSettings(SETTINGS_FILE);
   const { config, sources } = settingsStore.effectiveNotificationConfig(settings);
   const [version, restart] = await Promise.all([
-    updater.status().catch(() => ({})),
+    // Not while an update holds the git lock (minutes): the last known version.
+    maintenance === 'update' ? Promise.resolve(lastVersionInfo || {}) : updater.status().catch(() => ({})),
     managerRestartInfo().catch(() => null)
   ]);
   return {
@@ -1598,23 +1624,28 @@ function validateBackup(bundle) {
 
 // Body: a backup file's JSON. Saves the current state to backups/ first.
 app.post('/api/backup/restore', requireApiToken, async (req, res) => {
-  if (updateInProgress || managerShuttingDown) {
-    return res.status(409).json({ success: false, error: 'The manager is updating or restarting; try again in a minute.' });
-  }
   let clean;
   try {
     clean = validateBackup(req.body);
   } catch (err) {
     return res.status(400).json({ success: false, error: err.message });
   }
+  // No update, restart, other restore, or program starts meanwhile.
+  if (!claimMaintenance('restore')) return res.status(409).json({ success: false, error: busyReason() });
   try {
     // Programs the restored list doesn't have would keep running out of
-    // sight (and keep their ports): stop them first.
+    // sight (and keep their ports): stop them first, and forget their
+    // crash state (also for ones that aren't running, e.g. crashed).
     const keep = new Set(clean.config.programs.map(p => p.id));
-    for (const [id, proc] of [...processes.entries()]) {
-      if (keep.has(id)) continue;
+    let currentIds = [];
+    try { currentIds = loadConfig().programs.map(p => p.id); } catch (_) { /* unreadable: still clean up what we know */ }
+    const dropped = new Set([...currentIds, ...processes.keys(), ...pendingRestarts.keys(), ...restartGaveUp.keys(), ...lastExit.keys()]
+      .filter(id => !keep.has(id)));
+    for (const id of dropped) {
       resetCrashTracking(id);
-      if (proc.isRunning) {
+      lastExit.delete(id);
+      const proc = processes.get(id);
+      if (proc && proc.isRunning) {
         appendProgramLog(id, '[system] Stopped: not in the restored backup');
         await stopProgramAndWait(id);
       }
@@ -1642,6 +1673,8 @@ app.post('/api/backup/restore', requireApiToken, async (req, res) => {
     res.json({ success: true, programs: clean.config.programs.length, savedPrevious: path.basename(safety) });
   } catch (err) {
     res.status(500).json({ success: false, error: `Restore failed part-way: ${err.message}. The previous state is in ${BACKUP_DIR}.` });
+  } finally {
+    releaseMaintenance('restore');
   }
 });
 
@@ -1725,7 +1758,13 @@ function startProgram(programId, config, { auto = false } = {}) {
     err.code = 'ESHUTDOWN';
     throw err;
   }
-  if (!auto) resetCrashTracking(programId);
+  if (maintenance === 'restore') {
+    // The program list is being replaced: a program started now could end
+    // up running but no longer listed.
+    const err = new Error(MAINTENANCE_BUSY.restore);
+    err.code = 'ERESTORING';
+    throw err;
+  }
   const existingProcess = processes.get(programId);
 
   // Clean up exited processes before starting
@@ -1736,6 +1775,8 @@ function startProgram(programId, config, { auto = false } = {}) {
     err.code = 'EALREADY';
     throw err;
   }
+  // A fresh start (not the restart timer): forget earlier crashes.
+  if (!auto) resetCrashTracking(programId);
 
   const startScript = path.join(program.path, 'Start.sh');
 
@@ -1897,7 +1938,9 @@ function stopProgram(programId) {
   // the exit/error handler can clear it — otherwise every stop leaked a 10s timer.
   if (proc.killTimer) clearTimeout(proc.killTimer);
   proc.killTimer = setTimeout(() => {
-    if (proc.isRunning) {
+    // The group, not just the bash leader: an app Start.sh launched without
+    // `exec` can outlive it and keep the port.
+    if (proc.isRunning || processGroupAlive(proc.pid)) {
       signalProcessTree(proc, 'SIGKILL');
     }
   }, 10000);
@@ -2112,7 +2155,7 @@ function handleCrash(programId, desc) {
       } catch (err) {
         // Started by hand meanwhile, cancelled, or the manager is going down:
         // nothing went wrong with the program itself.
-        if (shouldAbort() || err.code === 'EALREADY' || err.code === 'ESHUTDOWN') return;
+        if (shouldAbort() || ['EALREADY', 'ESHUTDOWN', 'ERESTORING'].includes(err.code)) return;
         // Couldn't even launch (Start.sh gone, port taken...): counts as another crash.
         appendProgramLog(programId, `[system] Automatic restart failed: ${err.message}`);
         if (pendingRestarts.get(programId) === entry) pendingRestarts.delete(programId);
@@ -2142,6 +2185,7 @@ async function launchAutostart(config) {
       const result = await startProgramChecked(program.id, config);
       console.log(`  ✓ ${program.name} (${program.id}) started [PID ${result.pid}]`);
     } catch (err) {
+      if (err.code === 'ESHUTDOWN') break; // the manager is going down, not a failure
       console.error(`  ✗ ${program.name} (${program.id}) failed to start: ${err.message}`);
       appendProgramLog(program.id, `[system] Autostart failed: ${err.message}`);
       failed.push(`${program.name || program.id}: ${err.message}`);
@@ -2865,13 +2909,28 @@ function systemdUnitName() {
 // Something else restarts the manager when it exits (pm2, Docker, or
 // MANAGER_SUPERVISED=1 for anything we can't detect).
 function externallySupervised() {
-  return process.env.pm_id !== undefined || process.env.MANAGER_SUPERVISED === '1' || fs.existsSync('/.dockerenv');
+  return process.env.pm_id !== undefined ||           // pm2
+    process.env.SUPERVISOR_ENABLED === '1' ||          // supervisord
+    process.env.MANAGER_SUPERVISED === '1' ||          // anything else (see README)
+    process.pid === 1;                                 // a container's main process: its restart policy decides
 }
 
 // Started by hand in a terminal (./start-manager.sh): a replacement process
 // would detach from that terminal (Ctrl-C would no longer stop it).
+// The foreground job of a terminal: the kernel's stat line says which process
+// group owns the terminal (tpgid). A job started with `&`, or one whose
+// terminal has gone, isn't, and can restart itself safely.
 function startedFromTerminal() {
-  return Boolean(process.stdin.isTTY || process.stdout.isTTY);
+  try {
+    const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+    const f = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const pgrp = Number(f[2]);
+    const ttyNr = Number(f[4]);
+    const tpgid = Number(f[5]);
+    return ttyNr !== 0 && tpgid > 0 && tpgid === pgrp;
+  } catch (_) {
+    return Boolean(process.stdin.isTTY && process.stdout.isTTY); // no /proc (macOS)
+  }
 }
 
 async function managerRestartInfo() {
@@ -2909,26 +2968,31 @@ async function managerRestartInfo() {
 // then SIGKILL what's left. Exiting sooner would leave a slow-to-stop program
 // holding its port, and the next manager would refuse to autostart it.
 function stopAllProgramsAndWait(timeoutMs = 10000) {
-  const running = [...processes.entries()].filter(([, proc]) => proc.isRunning);
+  // Track process groups, not just the bash leaders: Start.sh may have started
+  // its app without `exec`, and that app is what holds the port.
+  const groups = [...processes.entries()]
+    .filter(([, proc]) => proc.isRunning || processGroupAlive(proc.pid))
+    .map(([id, proc]) => ({ id, proc }));
+  for (const { id, proc } of groups) {
+    console.log(`[manager] Stopping ${id} before restart...`);
+    proc.stoppedByUser = true;
+    signalProcessTree(proc, 'SIGTERM');
+  }
   return new Promise((resolve) => {
-    if (!running.length) return resolve();
-    let left = running.length;
-    const done = () => { if (--left === 0) { clearTimeout(timer); resolve(); } };
-    const timer = setTimeout(() => {
-      for (const [id, proc] of running) {
-        if (proc.isRunning) {
+    const deadline = Date.now() + timeoutMs;
+    const check = () => {
+      const alive = groups.filter(({ proc }) => processGroupAlive(proc.pid));
+      if (!alive.length) return resolve();
+      if (Date.now() >= deadline) {
+        for (const { id, proc } of alive) {
           console.log(`[manager] ${id} didn't stop in time; killing it`);
           signalProcessTree(proc, 'SIGKILL');
         }
+        return setTimeout(resolve, 300);
       }
-      setTimeout(resolve, 300);
-    }, timeoutMs);
-    for (const [id, proc] of running) {
-      console.log(`[manager] Stopping ${id} before restart...`);
-      proc.stoppedByUser = true;
-      proc.once('exit', done);
-      signalProcessTree(proc, 'SIGTERM');
-    }
+      setTimeout(check, 200);
+    };
+    check();
   });
 }
 
@@ -2957,27 +3021,49 @@ function restartManagerProcess(reason) {
 }
 
 app.post('/api/restart-manager', requireApiToken, async (req, res) => {
-  if (updateInProgress) {
-    return res.status(409).json({ success: false, error: 'An update is running; the manager restarts by itself when it finishes.' });
+  if (!claimMaintenance('restart')) return res.status(409).json({ success: false, error: busyReason() });
+  let restart;
+  try {
+    restart = await managerRestartInfo();
+  } catch (err) {
+    releaseMaintenance('restart');
+    return res.status(500).json({ success: false, error: err.message });
   }
-  const restart = await managerRestartInfo();
-  if (!restart.canRestart) return res.status(409).json({ success: false, error: restart.warning });
+  if (!restart.canRestart) {
+    releaseMaintenance('restart');
+    return res.status(409).json({ success: false, error: restart.warning });
+  }
   res.json({ success: true, message: 'HTTP Server Manager restarting…' });
-  restartManagerProcess('requested via /api/restart-manager');
+  restartManagerProcess('requested via /api/restart-manager'); // keeps the lock: we're going down
 });
 
 // ---------------------------------------------------------------------------
 // Updating the manager (see self-update.js)
 // ---------------------------------------------------------------------------
 const updater = createUpdater({ cwd: __dirname, log: (m) => console.log(m) });
-let updateInProgress = false;
 let lastNotifiedRemote = null;
+let lastVersionInfo = null;   // the latest answer, for while an update holds the git lock
+let runningCommit = null;     // the commit this process started from (set at startup)
 
 async function managerVersion({ fetch = false, branch = null } = {}) {
+  // During an update the updater's git lock is held for minutes (npm ci):
+  // answer from the last known state instead of making the page wait.
+  if (maintenance === 'update') {
+    return { ...(lastVersionInfo || {}), updateInProgress: true, canUpdate: false, reason: MAINTENANCE_BUSY.update };
+  }
   const [st, restart] = await Promise.all([updater.status({ fetch, branch }), managerRestartInfo()]);
-  const out = { ...st, restart, defaultBranch: DEFAULT_BRANCH, updateInProgress };
-  if (st.canUpdate && !restart.canRestart && !restart.manualRestart) return { ...out, canUpdate: false, reason: restart.warning };
-  return out;
+  const out = { ...st, restart, defaultBranch: DEFAULT_BRANCH, updateInProgress: false };
+  // Updated on disk but this process still runs the old code (a manager
+  // started from a terminal is restarted by hand).
+  if (runningCommit && st.current && st.current.commit !== runningCommit) {
+    out.restartNeeded = true;
+    out.runningCommit = runningCommit.slice(0, 7);
+  }
+  const result = st.canUpdate && !restart.canRestart && !restart.manualRestart
+    ? { ...out, canUpdate: false, reason: restart.warning }
+    : out;
+  if (!branch) lastVersionInfo = result;
+  return result;
 }
 
 // `?check=1` asks the git remote first; otherwise answers from the last check.
@@ -2997,27 +3083,26 @@ app.post('/api/manager/update', requireApiToken, async (req, res) => {
   if (branch && branch !== DEFAULT_BRANCH) {
     return res.status(400).json({ success: false, error: `Only switching to ${DEFAULT_BRANCH} is supported.` });
   }
-  if (updateInProgress) return res.status(409).json({ success: false, error: 'An update is already running.' });
-  if (managerShuttingDown) return res.status(409).json({ success: false, error: 'The manager is restarting.' });
-  // Claim the update before anything is awaited, so a second request can't
-  // slip in while the first is still checking.
-  updateInProgress = true;
+  // Claimed before anything is awaited, so no second update, restart or
+  // restore can slip in while this one is still checking.
+  if (!claimMaintenance('update')) return res.status(409).json({ success: false, error: busyReason() });
   try {
     const restart = await managerRestartInfo();
     if (!restart.canRestart && !restart.manualRestart) {
-      updateInProgress = false;
+      releaseMaintenance('update');
       return res.status(409).json({ success: false, error: restart.warning });
     }
     const result = await updater.apply({ branch: branch || null });
     if (restart.manualRestart) {
       // Started from a terminal: the new code is in place; it runs after a manual restart.
-      updateInProgress = false;
+      releaseMaintenance('update');
       return res.json({ success: true, ...result, manualRestart: true, message: restart.warning });
     }
     res.json({ success: true, ...result });
+    maintenance = 'restart';
     restartManagerProcess(`updated to ${result.to.slice(0, 7)}`);
   } catch (err) {
-    updateInProgress = false;
+    releaseMaintenance('update');
     res.status(400).json({ success: false, error: err.message });
   }
 });
@@ -3070,9 +3155,11 @@ async function monitorDevicesOnce() {
 // Look for updates every 6 hours (and once shortly after starting), and send
 // one low-priority notification per new version found.
 async function backgroundUpdateCheck() {
-  if (updateInProgress || managerShuttingDown) return;
+  if (maintenance || managerShuttingDown) return;
   try {
-    const st = await updater.status({ fetch: true });
+    // managerVersion, not updater.status: it also knows when the manager
+    // couldn't restart into the update (e.g. systemd Restart=no).
+    const st = await managerVersion({ fetch: true });
     // Only when it can actually be applied (not blocked by local edits etc.).
     if (st.canUpdate && st.behind > 0 && st.remote && st.remote.commit !== lastNotifiedRemote) {
       lastNotifiedRemote = st.remote.commit;
@@ -3282,7 +3369,7 @@ app.delete('/api/programs/:id', requireApiToken, async (req, res) => {
 
     console.log(`[manager] Removing program: ${programId}${removeFiles ? ' (with files)' : ''}`);
 
-    const config = loadConfig();
+    const config = structuredClone(loadConfig()); // edited below: never the cached copy
     const programIndex = config.programs.findIndex(p => p.id === programId);
 
     if (programIndex === -1) {
@@ -3351,6 +3438,7 @@ app.delete('/api/programs/:id', requireApiToken, async (req, res) => {
     processLogs.delete(programId);
     // A program re-added under the same id starts with a clean slate.
     resetCrashTracking(programId);
+    lastExit.delete(programId);
 
     // Remove the folder last — after the config is updated and the process exited.
     let filesRemoved = false;
@@ -3590,6 +3678,7 @@ async function startServer() {
     // Also confirms notifications work: restart the service and your phone pings.
     const autostarted = activeConfig.programs.filter(p => p.autostart === true).length;
     updater.status().then((st) => {
+      if (st.current) runningCommit = st.current.commit;
       const version = st.current ? ` Version ${st.current.shortCommit}${st.branch ? ` (${st.branch})` : ''}.` : '';
       if (st.current) console.log(`✓ Version ${st.current.shortCommit}${st.branch ? ` on ${st.branch}` : ''}: ${st.current.subject}`);
       notifier.notify({

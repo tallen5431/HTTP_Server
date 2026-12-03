@@ -63,8 +63,11 @@ function renderUpdate(st) {
     commits.appendChild(li);
   }
 
-  if (st.fetchError) setUpdateState(st.fetchError, 'warn');
-  else if (st.canUpdate) setUpdateState(`${st.behind} update${st.behind === 1 ? '' : 's'} available:`, 'available');
+  if (st.updateInProgress) setUpdateState('An update is already running (started from another tab or device). The manager restarts by itself when it finishes.', 'pending');
+  else if (st.fetchError) setUpdateState(st.fetchError, 'warn');
+  else if (st.restartNeeded && !st.canUpdate) {
+    setUpdateState(`Updated to ${st.current.shortCommit}, but the manager is still running ${st.runningCommit}: restart it to run the new version.`, 'warn');
+  } else if (st.canUpdate) setUpdateState(`${st.behind} update${st.behind === 1 ? '' : 's'} available:`, 'available');
   else if (st.reason === 'Already up to date.') setUpdateState('✓ Up to date', 'ok');
   else setUpdateState(st.reason || '', 'warn');
 
@@ -82,8 +85,8 @@ function renderUpdate(st) {
       `You're on the test branch "${st.branch}". Switch to ${st.defaultBranch} for regular updates once it's merged.`;
   }
 
-  apply.disabled = updateBusy || !st.canUpdate;
-  document.getElementById('btnSwitchMain').disabled = updateBusy;
+  apply.disabled = updateBusy || st.updateInProgress || !st.canUpdate;
+  document.getElementById('btnSwitchMain').disabled = updateBusy || Boolean(st.updateInProgress);
 }
 
 async function loadUpdateStatus({ check = false, branch = null } = {}) {
@@ -182,7 +185,11 @@ async function runUpdate(branch = null) {
     document.getElementById('btnSwitchMain').disabled = false;
     if (err.message === 'Unauthorized') return;
     setUpdateState(err.message, 'warn');
-    showToast('Update failed; nothing was changed', 'error', 6000);
+    // Only say "unchanged" when the server says so: an update that couldn't be
+    // fully undone needs attention.
+    showToast(/didn't fully work/.test(err.message)
+      ? 'Update failed and could not be fully undone: see the Update dialog'
+      : 'Update failed; the manager was left as it was', 'error', 8000);
     if (lastVersion) document.getElementById('btnApplyUpdate').disabled = !lastVersion.canUpdate;
   }
   return true;

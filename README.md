@@ -657,6 +657,7 @@ endpoint below requires the `Authorization: Bearer` header** — only
 - `GET /api/stats` - Get statistics
 - `GET /api/health` - Health check
 - `POST /api/restart-manager` - Restart the manager process (requires auth). Under systemd it exits with code 75 for systemd to start it again (refused, with the fix, when the unit's `Restart=` wouldn't); outside systemd it starts its own replacement
+  - Other supervisors are detected through pm2's `pm_id`, supervisord's `SUPERVISOR_ENABLED`, or the manager being a container's main process (PID 1); the manager then just exits and lets them restart it. For any other supervisor that restarts it on exit, set `MANAGER_SUPERVISED=1`. A manager started in the foreground of a terminal can't restart itself: updates are installed and it asks you to restart it there.
 - `GET /api/manager/version` - Running version, new commits on the remote, and whether an update can go ahead (`?check=1` fetches first; `?branch=main` describes switching to main)
 - `POST /api/manager/update` - Fast-forward to the remote, reinstall packages if they changed, verify the new code loads (rolling back if not), and restart. Body `{ "branch": "main" }` switches to main
 

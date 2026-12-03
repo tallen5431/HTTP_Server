@@ -85,30 +85,51 @@ function savedPersist(deviceId) {
   return (deviceSettingsById[deviceId] || {}).persist === true;
 }
 
-// One time per browser: hand the manager any login names saved here by the
-// old version, then forget them, so a name cleared elsewhere can't come back.
-function migrateLocalLogins(devices) {
-  if (readPref('deviceSettingsMigrated', false)) return;
-  for (const device of devices) {
-    let user = '';
-    try { user = localStorage.getItem(`sshUser:${device.id}`) || ''; } catch (_) { /* unavailable */ }
-    const persist = readPref(`sshPersist:${device.id}`, false) === true;
-    if (user && !deviceSettingsById[device.id]) {
-      deviceSettingsById[device.id] = { user, persist };
-      sendDeviceSettings(device.id, user, persist, { quiet: true }).then((ok) => {
-        if (!ok) delete deviceSettingsById[device.id]; // e.g. a name the manager rejects
-      });
-    }
-  }
+// One time per browser: hand the manager any login names (and "keep session"
+// choices) saved here by the old version, then forget them, so a name cleared
+// elsewhere can't come back. A device whose hand-over fails (offline manager,
+// say) keeps its local copy and is tried again next time.
+let migratingLogins = false;
+async function migrateLocalLogins(devices) {
+  if (migratingLogins || readPref('deviceSettingsMigrated', false)) return;
+  migratingLogins = true;
+  let allDone = true;
+  const localKeys = (id) => [`sshUser:${id}`, `sshPersist:${id}`];
   try {
-    for (const key of Object.keys(localStorage)) {
-      if (key.startsWith('sshUser:') || key.startsWith('sshPersist:')) localStorage.removeItem(key);
+    for (const device of devices) {
+      let user = '';
+      try { user = localStorage.getItem(`sshUser:${device.id}`) || ''; } catch (_) { /* unavailable */ }
+      const persist = readPref(`sshPersist:${device.id}`, false) === true;
+      if ((user || persist) && !deviceSettingsById[device.id]) {
+        const shown = { user, persist };
+        deviceSettingsById[device.id] = shown;
+        const ok = await sendDeviceSettings(device.id, user, persist, { quiet: true, onlyIf: shown });
+        if (!ok) {
+          // Undo only what we showed: not a value typed in the meantime.
+          if (deviceSettingsById[device.id] === shown) delete deviceSettingsById[device.id];
+          allDone = false;
+          continue;
+        }
+      }
+      try { localKeys(device.id).forEach(k => localStorage.removeItem(k)); } catch (_) { /* unavailable */ }
     }
-  } catch (_) { /* unavailable */ }
-  writePref('deviceSettingsMigrated', true);
+    if (allDone) {
+      // Leftovers for devices that aren't listed any more.
+      try {
+        for (const key of Object.keys(localStorage)) {
+          if (key.startsWith('sshUser:') || key.startsWith('sshPersist:')) localStorage.removeItem(key);
+        }
+      } catch (_) { /* unavailable */ }
+      writePref('deviceSettingsMigrated', true);
+    }
+  } finally {
+    migratingLogins = false;
+  }
 }
 
-async function sendDeviceSettings(deviceId, user, persist, { quiet = false } = {}) {
+// `onlyIf`: apply the manager's answer only if the row still shows that
+// value (nothing was typed while the save was on its way).
+async function sendDeviceSettings(deviceId, user, persist, { quiet = false, onlyIf = null } = {}) {
   try {
     const res = await api(`/api/remote-hosts/${encodeURIComponent(deviceId)}/settings`, {
       method: 'PUT',
@@ -117,7 +138,9 @@ async function sendDeviceSettings(deviceId, user, persist, { quiet = false } = {
     });
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-    deviceSettingsById[deviceId] = { user: body.settings.user || '', persist: body.settings.persist === true };
+    if (!onlyIf || deviceSettingsById[deviceId] === onlyIf) {
+      deviceSettingsById[deviceId] = { user: body.settings.user || '', persist: body.settings.persist === true };
+    }
     return true;
   } catch (err) {
     if (!quiet && err.message !== 'Unauthorized') showToast(`Couldn't save settings: ${err.message}`, 'error');
@@ -967,12 +990,24 @@ function onTerminalTouchStart(e) {
   stopFlick();
   // Ours alone: xterm's own touch handlers would scroll a second time.
   e.stopPropagation();
+  seedGesture(e);
+}
+
+// (Re)start from the fingers now down: two pinch, one drags, more do
+// nothing. Also when a finger lifts and others stay, so a drag never
+// continues from a lifted finger's old position.
+function seedGesture(e) {
+  gesture.pinch = null;
   if (e.touches.length === 2) {
     gesture.pinch = { start: touchDistance(e.touches), size: terminalState.term.options.fontSize };
     gesture.dragging = false;
-    return;
+    gesture.samples = [];
+  } else if (e.touches.length === 1) {
+    seedDrag(e.touches[0], e.timeStamp);
+  } else {
+    gesture.dragging = false;
+    gesture.samples = [];
   }
-  seedDrag(e.touches[0], e.timeStamp);
 }
 
 // Start a one-finger drag from this touch (also after a pinch's second
@@ -1010,13 +1045,12 @@ function onTerminalTouchMove(e) {
 function onTerminalTouchEnd(e) {
   if (!terminalState) return;
   e.stopPropagation();
-  if (gesture.pinch && e.touches.length === 1) {
-    gesture.pinch = null;
-    seedDrag(e.touches[0], e.timeStamp);
+  if (e.touches.length) {
+    seedGesture(e);
     return;
   }
-  if (e.touches.length < 2) gesture.pinch = null;
-  if (!gesture.dragging || e.touches.length) return;
+  gesture.pinch = null;
+  if (!gesture.dragging) return;
   gesture.dragging = false;
   // A flick keeps scrolling and slows down, like any other list on the phone.
   const first = gesture.samples[0];

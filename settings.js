@@ -21,12 +21,20 @@ function isHttpUrl(v) {
   try { return /^https?:$/.test(new URL(v).protocol); } catch (_) { return false; }
 }
 
+function urlHost(v) {
+  try { return new URL(v).host.toLowerCase(); } catch (_) { return null; }
+}
+
 function loadSettings(file) {
   const raw = readJsonFile(file, {});
   const n = raw.notifications && typeof raw.notifications === 'object' ? raw.notifications : {};
   const notifications = {};
   for (const key of Object.keys(NOTIFICATION_ENV)) {
     if (typeof n[key] === 'string' && n[key].trim()) notifications[key] = n[key].trim();
+  }
+  // The ntfy server the saved token was entered for (see effectiveNotificationConfig).
+  if (notifications.ntfyToken && typeof n.ntfyTokenHost === 'string' && n.ntfyTokenHost) {
+    notifications.ntfyTokenHost = n.ntfyTokenHost;
   }
   return { notifications };
 }
@@ -44,7 +52,7 @@ function checkNotificationValue(key, value) {
 
 // `input` fields: undefined = leave as is, '' = clear (back to the env value).
 // Everything is checked before anything is written.
-function updateNotificationSettings(file, input) {
+function updateNotificationSettings(file, input, env = process.env) {
   const settings = loadSettings(file);
   const n = { ...settings.notifications };
   const changes = [];
@@ -58,28 +66,52 @@ function updateNotificationSettings(file, input) {
     if (value) n[key] = value;
     else delete n[key];
   }
+  // A token belongs to the server it was entered for: remember that server,
+  // so it's never sent to a different one if the topic URL changes later.
+  if (changes.some(([key, value]) => key === 'ntfyToken' && value)) {
+    n.ntfyTokenHost = urlHost(n.ntfyUrl || env[NOTIFICATION_ENV.ntfyUrl] || '') || undefined;
+  }
+  if (!n.ntfyToken) delete n.ntfyTokenHost;
   const next = { ...settings, notifications: n };
   writeJsonFile(file, next);
   return next;
 }
 
 // What the notifier should use: the Settings value, else the environment.
-// The ntfy URL and token are a pair: a topic URL set on the Settings page
-// never borrows the env file's token, which belongs to the env file's server
-// (it would fail there, or leak the token to another server).
+// An ntfy token only ever goes to the server it belongs to: a token from the
+// env file to the env file's ntfy host, one saved on the Settings page to the
+// host it was saved for. Otherwise it would fail there, or leak the token to
+// another server.
 function effectiveNotificationConfig(settings, env = process.env) {
   const config = {};
   const sources = {};
+  const n = settings.notifications;
   for (const [key, envName] of Object.entries(NOTIFICATION_ENV)) {
-    if (settings.notifications[key]) {
-      config[key] = settings.notifications[key];
+    if (n[key]) {
+      config[key] = n[key];
       sources[key] = 'settings';
-    } else if (env[envName] && !(key === 'ntfyToken' && sources.ntfyUrl === 'settings')) {
+    } else if (env[envName]) {
       config[key] = env[envName];
       sources[key] = 'env';
     } else {
       config[key] = '';
       sources[key] = null;
+    }
+  }
+  const host = urlHost(config.ntfyUrl);
+  const tokenFits = sources.ntfyToken === 'settings'
+    // Saved before the host was recorded: only with a Settings-page URL, as before.
+    ? (n.ntfyTokenHost ? n.ntfyTokenHost === host : sources.ntfyUrl === 'settings')
+    : urlHost(env[NOTIFICATION_ENV.ntfyUrl] || '') === host;
+  if (sources.ntfyToken && !tokenFits) {
+    // A Settings token that doesn't fit doesn't hide a fitting env token.
+    const envToken = env[NOTIFICATION_ENV.ntfyToken];
+    if (sources.ntfyToken === 'settings' && envToken && urlHost(env[NOTIFICATION_ENV.ntfyUrl] || '') === host) {
+      config.ntfyToken = envToken;
+      sources.ntfyToken = 'env';
+    } else {
+      config.ntfyToken = '';
+      sources.ntfyToken = null;
     }
   }
   return { config, sources };

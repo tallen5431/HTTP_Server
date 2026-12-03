@@ -198,3 +198,53 @@ test('Restart Manager waits for a slow program to exit before the manager does',
   assert.ok(fs.existsSync(marker), 'the program had finished stopping when the manager exited');
   assert.strictEqual(m.child.exitCode, 75);
 });
+
+test('during a restore, Restart Manager, Update and program starts are refused', async (t) => {
+  const m = await startManager([
+    { id: 'slowstop', script: "trap 'sleep 3; exit 0' TERM\nwhile true; do sleep 0.2; done" },
+    { id: 'other', script: 'exec sleep 1031' }
+  ]);
+  t.after(() => m.stop());
+  await m.api('POST', '/api/programs/slowstop/start');
+  await sleep(500);
+  const backup = (await m.api('GET', '/api/backup')).body;
+  backup.config.programs = backup.config.programs.filter(p => p.id === 'other');
+  const restoring = m.api('POST', '/api/backup/restore', backup); // waits ~3 s for slowstop
+  await sleep(500);
+  const restart = await m.api('POST', '/api/restart-manager');
+  assert.strictEqual(restart.status, 409);
+  assert.match(restart.body.error, /restored/);
+  assert.strictEqual((await m.api('POST', '/api/manager/update')).status, 409);
+  const start = await m.api('POST', '/api/programs/other/start');
+  assert.notStrictEqual(start.status, 200, 'no start while the program list is being replaced');
+  assert.strictEqual(pgrepCount('sleep 1031'), 0);
+  assert.strictEqual((await restoring).status, 200);
+  assert.strictEqual(m.child.exitCode, null, 'the manager is still running');
+  assert.strictEqual((await m.api('POST', '/api/programs/other/start')).status, 200, 'starts work again afterwards');
+  await m.api('POST', '/api/programs/other/stop');
+});
+
+test('Restart Manager also stops what Start.sh left running after bash exits', async (t) => {
+  // Start.sh starts its app without `exec`, and the app ignores SIGTERM:
+  // bash exits at once, the app keeps the process group (and its port) alive.
+  const m = await startManager([{ id: 'stubborn', script: "(trap '' TERM; exec sleep 1032) &\nwait" }]);
+  t.after(() => m.stop());
+  await m.api('POST', '/api/programs/stubborn/start');
+  await waitFor(() => pgrepCount('sleep 1032') === 1, 5000, 'the app to run');
+  await m.api('POST', '/api/restart-manager');
+  await waitFor(() => m.child.exitCode !== null, 20000, 'the manager to exit');
+  assert.strictEqual(pgrepCount('sleep 1032'), 0, 'the app was killed before the manager exited');
+});
+
+test('a crashed program that a restore drops forgets its crash state', async (t) => {
+  const flaky = await flakyProgram('restore-drop');
+  const m = await startManager([flaky.def, { id: 'keeper', script: 'exec sleep 1033' }]);
+  t.after(() => { m.stop(); fs.rmSync(flaky.mark, { force: true }); });
+  await m.api('POST', '/api/programs/flaky/start');
+  await waitFor(async () => (await m.status('flaky')).restart, 5000, 'the crash');
+  const backup = (await m.api('GET', '/api/backup')).body;
+  backup.config.programs = backup.config.programs.filter(p => p.id === 'keeper');
+  assert.strictEqual((await m.api('POST', '/api/backup/restore', backup)).status, 200);
+  await sleep(3000); // past the first restart delay
+  assert.strictEqual(m.runs('flaky'), 1, 'the pending restart never fired');
+});
