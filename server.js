@@ -1475,7 +1475,9 @@ app.put('/api/remote-hosts/:id/settings', (req, res) => {
     const saved = deviceSettings.setDeviceSettings(DEVICE_SETTINGS_FILE, req.params.id, req.body || {});
     res.json({ success: true, settings: saved });
   } catch (err) {
-    res.status(400).json({ success: false, error: err.message });
+    // 400 only for a refused value; a failed write (disk full, permissions)
+    // is the manager's problem, and the page keeps its copy to try again.
+    res.status(err.code ? 500 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -2971,8 +2973,46 @@ function externallySupervised() {
   return process.env.pm_id !== undefined ||           // pm2
     process.env.SUPERVISOR_ENABLED === '1' ||          // supervisord
     process.env.MANAGER_SUPERVISED === '1' ||          // anything else (see README)
-    process.pid === 1 ||                               // a container's main process: its restart policy decides
-    fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv'); // docker / podman (also under tini, npm or sh)
+    containerMainProcess();                            // its exit ends the container: the restart policy decides
+}
+
+// In a container, our exit brings us back only if it ends the container:
+// we're PID 1, or every process from us up to PID 1 is a thin wrapper (tini,
+// `sh -c`, npm...) waiting on us. In a dev container whose PID 1 is
+// `sleep infinity`, or an interactive shell we were started from in the
+// background, nothing would restart us: then we restart ourselves.
+const CONTAINER_WRAPPERS = new Set(['tini', 'docker-init', 'dumb-init', 'catatonit', 'sh', 'dash', 'ash', 'bash', 'npm', 'npm start', 'node', 'yarn', 'pnpm']);
+const SHELLS = new Set(['sh', 'dash', 'ash', 'bash']);
+function procStat(pid) {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const f = stat.slice(stat.lastIndexOf(')') + 2).split(' '); // f[1] ppid, f[2] pgrp, f[4] tty_nr
+  return { comm: stat.slice(stat.indexOf('(') + 1, stat.lastIndexOf(')')), ppid: Number(f[1]), pgrp: Number(f[2]), ttyNr: Number(f[4]) };
+}
+// Parameters for the tests (a fake process tree).
+function containerMainProcess({
+  pid: selfPid = process.pid, ppid: selfPpid = process.ppid, stat = procStat,
+  inContainer = () => fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv')
+} = {}) {
+  if (selfPid === 1) return true;
+  if (!inContainer()) return false;
+  const procStat = stat;
+  try {
+    let pid = selfPpid;
+    for (let i = 0; i < 8 && pid > 1; i++) {
+      const p = procStat(pid);
+      if (!CONTAINER_WRAPPERS.has(p.comm)) return false;
+      pid = p.ppid;
+    }
+    if (pid !== 1) return false;
+    const init = procStat(1);
+    if (!CONTAINER_WRAPPERS.has(init.comm)) return false;
+    // An interactive shell as PID 1 (`docker run -it image bash`) puts each
+    // job in its own process group: a background job's exit doesn't end it.
+    if (SHELLS.has(init.comm) && init.ttyNr !== 0 && procStat('self').pgrp !== init.pgrp) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 // Started by hand in a terminal (./start-manager.sh): a replacement process
@@ -2998,7 +3038,10 @@ async function managerRestartInfo() {
     // pm2 / supervisord / MANAGER_SUPERVISED are explicit; a container is only
     // a guess, and someone running the manager by hand in a dev container's
     // terminal needs the terminal answer instead.
-    const explicit = process.env.pm_id !== undefined || process.env.SUPERVISOR_ENABLED === '1' || process.env.MANAGER_SUPERVISED === '1';
+    // A container's main process (PID 1) counts too, even with a TTY
+    // (`docker run -it`, compose `tty: true`): its restart policy decides.
+    const explicit = process.env.pm_id !== undefined || process.env.SUPERVISOR_ENABLED === '1' ||
+      process.env.MANAGER_SUPERVISED === '1' || process.pid === 1;
     if (explicit) return { managedBy: 'supervisor', canRestart: true };
     if (startedFromTerminal()) {
       return {
@@ -3803,6 +3846,7 @@ if (require.main === module) {
 function __setNotifierForTests(n) { notifier = n; }
 
 module.exports = {
+  containerMainProcess,
   trackNotAnswering,
   isValidHealthPath,
   nextHttpHealth,

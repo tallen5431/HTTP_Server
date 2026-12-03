@@ -90,10 +90,12 @@ function savedPersist(deviceId) {
 // elsewhere can't come back. A device whose hand-over fails (offline manager,
 // say) keeps its local copy and is tried again next time.
 let migratingLogins = false;
+// Resolves to true when a row now shows something other than it was drawn with.
 async function migrateLocalLogins(devices) {
-  if (migratingLogins || readPref('deviceSettingsMigrated', false)) return;
+  if (migratingLogins || readPref('deviceSettingsMigrated', false)) return false;
   migratingLogins = true;
   let allDone = true;
+  let rowsChanged = false;
   const localKeys = (id) => [`sshUser:${id}`, `sshPersist:${id}`];
   try {
     // Every row shows its old value straight away (the rows are drawn right
@@ -110,10 +112,23 @@ async function migrateLocalLogins(devices) {
     for (const { device, shown } of work) {
       // Edited in the meantime: that save covers it.
       if (shown && deviceSettingsById[device.id] === shown) {
-        const ok = await sendDeviceSettings(device.id, shown.user, shown.persist, { quiet: true, onlyIf: shown });
+        let ok = await sendDeviceSettings(device.id, shown.user, shown.persist, { quiet: true, onlyIf: shown });
+        if (ok === 'rejected' && shown.user && deviceSettingsById[device.id] === shown) {
+          // Old versions accepted any name; the manager refuses this one.
+          // Keep the "keep session" choice without it, and say so.
+          const without = { user: '', persist: shown.persist };
+          deviceSettingsById[device.id] = without;
+          rowsChanged = true;
+          ok = shown.persist ? await sendDeviceSettings(device.id, '', true, { quiet: true, onlyIf: without }) : true;
+          if (ok === true) {
+            showToast(`Dropped the saved login "${shown.user}" for ${device.name || device.id}: not a valid SSH user name`, 'error', 7000);
+          } else if (deviceSettingsById[device.id] === without) {
+            delete deviceSettingsById[device.id];
+          }
+        }
         if (ok !== true) {
           // Undo only what we showed: not a value typed in the meantime.
-          if (deviceSettingsById[device.id] === shown) delete deviceSettingsById[device.id];
+          if (deviceSettingsById[device.id] === shown) { delete deviceSettingsById[device.id]; rowsChanged = true; }
           // Offline and the like: try again next time. A name the manager
           // refuses (old versions accepted anything) never will be: drop it.
           if (ok !== 'rejected') { allDone = false; continue; }
@@ -133,6 +148,7 @@ async function migrateLocalLogins(devices) {
   } finally {
     migratingLogins = false;
   }
+  return rowsChanged;
 }
 
 // `onlyIf`: apply the manager's answer only if the row still shows that
@@ -256,7 +272,13 @@ async function loadDevices(fresh) {
     list.appendChild(empty);
     return;
   }
-  migrateLocalLogins(currentDevices);
+  const drawn = currentDevices;
+  migrateLocalLogins(drawn).then((changed) => {
+    // Redraw (once) if a migrated value had to change and the list is unchanged.
+    if (!changed || currentDevices !== drawn) return;
+    list.textContent = '';
+    drawn.forEach(device => list.appendChild(renderDeviceRow(device, { freshHealth: false })));
+  });
   currentDevices.forEach(device => list.appendChild(renderDeviceRow(device, { freshHealth: fresh })));
 }
 

@@ -186,6 +186,12 @@ async function runUpdate(branch = null) {
     document.getElementById('btnCheckUpdates').disabled = false;
     document.getElementById('btnSwitchMain').disabled = false;
     if (err.message === 'Unauthorized') return;
+    if (err.message === 'Rate limited') {
+      // Refused before it ran (api() already said so): nothing happened.
+      setUpdateState('Too many attempts; wait a minute and try again.', 'warn');
+      if (lastVersion) document.getElementById('btnApplyUpdate').disabled = !lastVersion.canUpdate;
+      return true;
+    }
     setUpdateState(err.message, 'warn');
     // Only say "unchanged" when the server says so: an update that couldn't be
     // fully undone needs attention.

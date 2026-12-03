@@ -318,3 +318,25 @@ test('not answering: alert once after 5 min, all-clear when it answers, again if
   server.trackNotAnswering('web', fresh, program, 8080, false);
   assert.strictEqual(sent.length, 3, 'a program still starting up gets its 5 minutes');
 });
+
+test('containers: restart via the container only when our exit ends it', () => {
+  const { containerMainProcess } = require('../server.js');
+  const tree = (procs) => (pid) => {
+    const p = procs[pid];
+    if (!p) throw new Error(`no ${pid}`);
+    return { comm: p[0], ppid: p[1], pgrp: p[2] || 1, ttyNr: p[3] || 0 };
+  };
+  const inContainer = () => true;
+  assert.strictEqual(containerMainProcess({ pid: 1, inContainer: () => false }), true, 'PID 1');
+  assert.strictEqual(containerMainProcess({ pid: 7, ppid: 1, inContainer: () => false, stat: tree({}) }), false, 'not a container');
+  // docker run --init: tini -> node
+  assert.strictEqual(containerMainProcess({ pid: 7, ppid: 1, inContainer, stat: tree({ 1: ['tini', 0], self: ['node', 1, 7] }) }), true);
+  // CMD npm start: npm -> sh -> node
+  assert.strictEqual(containerMainProcess({ pid: 9, ppid: 8, inContainer, stat: tree({ 1: ['npm start', 0], 8: ['sh', 1], self: ['node', 8, 1] }) }), true);
+  // dev container: PID 1 sleeps, the manager was started from `docker exec`
+  assert.strictEqual(containerMainProcess({ pid: 9, ppid: 8, inContainer, stat: tree({ 1: ['sleep', 0], 8: ['bash', 0], self: ['node', 8, 9] }) }), false);
+  // docker run -it image bash, then `./start-manager.sh &`: its own process group
+  assert.strictEqual(containerMainProcess({ pid: 9, ppid: 1, inContainer, stat: tree({ 1: ['bash', 0, 1, 34816], self: ['node', 1, 9, 34816] }) }), false);
+  // docker run -it with CMD sh -c "node server.js": same group as PID 1
+  assert.strictEqual(containerMainProcess({ pid: 9, ppid: 1, inContainer, stat: tree({ 1: ['sh', 0, 1, 34816], self: ['node', 1, 1, 34816] }) }), true);
+});
