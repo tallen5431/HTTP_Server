@@ -2275,3 +2275,50 @@ html.terminal-open body {
 .program-restart-row.hidden {
   display: none;
 }
+
+/* Log panel: copy/download buttons, and new output held back while reading. */
+.btn-log-action {
+  background: none;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 0.8rem;
+  color: #555;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-log-action:hover {
+  background: #f0f0f0;
+}
+
+.logs-body {
+  position: relative;
+}
+
+.logs-content {
+  overscroll-behavior: contain;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.logs-new {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  border: none;
+  border-radius: 16px;
+  padding: 6px 14px;
+  background: #2f80ed;
+  color: #fff;
+  font: inherit;
+  font-size: 0.8rem;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  cursor: pointer;
+}
+
+.logs-new.hidden {
+  display: none;
+}

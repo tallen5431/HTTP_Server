@@ -90,7 +90,20 @@ needs_install() {
   [ ! -d "$SCRIPT_DIR/node_modules/express" ] && return 0
   [ ! -d "$SCRIPT_DIR/node_modules/ws" ] && return 0
   [ "$SCRIPT_DIR/package.json" -nt "$SCRIPT_DIR/node_modules" ] && return 0
+  # A security update can change only the lockfile.
+  [ -f "$SCRIPT_DIR/package-lock.json" ] && [ "$SCRIPT_DIR/package-lock.json" -nt "$SCRIPT_DIR/node_modules" ] && return 0
   return 1
+}
+
+# npm ci installs exactly what package-lock.json lists and never rewrites it
+# (npm install can reformat it for the local npm version, which then blocks
+# the next git pull). Plain install only without a lockfile.
+npm_install_deps() {
+  if [ -f "$SCRIPT_DIR/package-lock.json" ]; then
+    npm ci --no-audit --no-fund
+  else
+    npm install --no-audit --no-fund
+  fi
 }
 
 if [ "$SKIP_INSTALL" -eq 0 ] && needs_install; then
@@ -110,14 +123,14 @@ EOF
   else
     echo "📦 Installing dependencies (first run only)..."
   fi
-  if ! npm install --no-audit --no-fund; then
+  if ! npm_install_deps; then
     cat >&2 <<EOF
 
 ❌ npm install failed. This usually means no internet connection, or no write
    permission in $SCRIPT_DIR.
 
    Fix the cause and re-run, or install dependencies manually with:
-     cd "$SCRIPT_DIR" && npm install
+     cd "$SCRIPT_DIR" && npm ci
 EOF
     exit 1
   fi

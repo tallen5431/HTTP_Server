@@ -20,7 +20,8 @@ A simple, self-configuring HTTP server manager that automatically detects your n
 - **⏻ Autostart Toggle**: Flip autostart-on-boot per program right from its card
 - **🔁 Restart on Crash**: Per-program switch; a program that exits with an error is started again after a growing delay, and the manager gives up (and says so) after 5 crashes in 10 minutes
 - **🔔 Phone Notifications**: Optional crash alerts through [ntfy](https://ntfy.sh) or a Discord webhook
-- **🗂️ Persistent Logs**: Program output is mirrored to disk, so history survives a manager restart
+- **🗂️ Persistent Logs**: Program output is mirrored to disk, so history survives a manager restart. The log panel follows new output but holds still while you select text or scroll up (tap **New output ↓** to catch up), and has **Copy** and **Download** (the full file, earlier runs included)
+- **🛟 Safe Config Saves**: `config.json` is written atomically, so a crash or power cut mid-save can't corrupt it; if it is ever unreadable at startup, the manager runs from the newest good backup instead of refusing to start
 - **🖥️ Tailnet SSH Terminal**: Lists every device on your tailnet and opens an SSH terminal to one in the browser (see [SSH Terminal](#ssh-terminal-for-tailnet-devices))
 
 ## Prerequisites
@@ -577,6 +578,7 @@ endpoint below requires the `Authorization: Bearer` header** — only
 - `POST /api/programs/:id/stop` - Stop a program (or cancel a pending crash restart)
 - `POST /api/programs/:id/restart` - Restart a program (waits for the real exit, then starts)
 - `GET /api/programs/:id/logs` - Get program logs
+- `GET /api/programs/:id/logs/download` - The whole log file from disk (previous rotation plus current), as a download
 
 **Program Management:**
 - `POST /api/programs` - Add a new program

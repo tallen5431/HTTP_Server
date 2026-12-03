@@ -173,7 +173,7 @@ function loadConfig() {
           const autoConfig = generateConfig(projects);
 
           // Save the auto-generated config
-          fs.writeFileSync(CONFIG_FILE, JSON.stringify(autoConfig, null, 2), 'utf8');
+          writeConfigFile(autoConfig);
           console.log(`✅ Auto-generated config.json with ${projects.length} project(s)\n`);
 
           cachedConfig = autoConfig;
@@ -215,8 +215,54 @@ function loadConfig() {
     if (cachedConfig) {
       return cachedConfig;
     }
+    // Nothing cached (the manager is just starting): rather than refuse to
+    // start, run from the newest backup that's still good.
+    const backup = loadNewestGoodBackup();
+    if (backup) {
+      console.error(`[manager] ⚠️  ${CONFIG_FILE} is unreadable; running from the backup ${backup.name}.`);
+      console.error('[manager]    Fix or replace config.json; the next change saved from the UI overwrites it.');
+      cachedConfig = backup.config;
+      // Don't re-read (and re-report) the broken file until it changes.
+      try { cachedConfigMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs; } catch (_) { cachedConfigMtimeMs = null; }
+      return cachedConfig;
+    }
     throw err;
   }
+}
+
+// Save config.json so a crash or power cut mid-write can never leave it
+// half-written: write a temp file next to it, flush it to disk, then rename it
+// over the old one (atomic on the same filesystem). Follows a symlinked config
+// to its real file so the link itself is kept.
+function writeConfigFile(config) {
+  const target = fs.existsSync(CONFIG_FILE) ? fs.realpathSync(CONFIG_FILE) : path.resolve(CONFIG_FILE);
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.tmp`);
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeSync(fd, JSON.stringify(config, null, 2));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, target);
+}
+
+// The newest config.json.backup.* that parses and validates, for starting up
+// when config.json itself is unreadable. Never written back automatically:
+// the broken file stays for the user to look at or replace.
+function loadNewestGoodBackup() {
+  const dir = path.dirname(path.resolve(CONFIG_FILE));
+  const base = path.basename(CONFIG_FILE) + '.backup.';
+  let names;
+  try { names = fs.readdirSync(dir).filter(n => n.startsWith(base)).sort().reverse(); } catch (_) { return null; }
+  for (const name of names) {
+    try {
+      const config = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      validateConfig(config);
+      return { config, name };
+    } catch (_) { /* try the next one */ }
+  }
+  return null;
 }
 
 // Keep at most this many config.json.backup.* files so they don't pile up.
@@ -1146,6 +1192,22 @@ app.get('/api/programs/:id/logs', (req, res) => {
   res.json(logs);
 });
 
+// The program's whole log file (previous rotation first, then the current
+// file), as a download. The name is sanitized the same way the files are
+// written, so the path can't leave LOG_DIR.
+app.get('/api/programs/:id/logs/download', (req, res) => {
+  const base = path.join(LOG_DIR, `${sanitizeLogName(req.params.id)}.log`);
+  const parts = [base + '.1', base].filter(f => fs.existsSync(f));
+  if (!parts.length) return res.status(404).json({ success: false, error: 'No log file yet' });
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${sanitizeLogName(req.params.id)}.log"`);
+  try {
+    res.send(Buffer.concat(parts.map(f => fs.readFileSync(f))));
+  } catch (err) {
+    res.status(500).json({ success: false, error: `Could not read the log: ${err.message}` });
+  }
+});
+
 app.get('/api/config', (req, res) => {
   const config = loadConfig();
   res.json({ ...config, projectsDir: PROJECTS_DIR });
@@ -1664,7 +1726,7 @@ function runRediscovery(projectsDir) {
   const newConfig = preserveExistingProgramOverrides(generateConfig(projects), existingConfig);
   validateConfig(newConfig);
 
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(newConfig, null, 2), 'utf8');
+  writeConfigFile(newConfig);
   console.log(`[manager] Regenerated config with ${projects.length} project(s)`);
 
   // Clear cache so the next read reloads.
@@ -2376,7 +2438,7 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
     backupConfigFile();
 
     // Save updated config
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+    writeConfigFile(config);
     console.log(`[manager] Updated program: ${programId}`);
 
     // Clear cache
@@ -2445,7 +2507,7 @@ app.post('/api/programs', requireApiToken, (req, res) => {
     backupConfigFile();
 
     // Save updated config
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+    writeConfigFile(config);
     console.log(`[manager] Added new program: ${newProgram.id}`);
 
     // Clear cache
@@ -2540,7 +2602,7 @@ app.delete('/api/programs/:id', requireApiToken, async (req, res) => {
     backupConfigFile();
 
     // Save updated config
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+    writeConfigFile(config);
     console.log(`[manager] Removed program: ${programId}`);
 
     // Clear cache

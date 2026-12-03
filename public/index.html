@@ -171,11 +171,17 @@
           <h4>Logs</h4>
           <div class="logs-controls">
             <input type="text" class="log-search" placeholder="Search logs...">
+            <button class="btn-log-action btn-copy-logs" title="Copy the lines shown">Copy</button>
+            <button class="btn-log-action btn-download-logs" title="Download the full log file (includes earlier runs)">⬇</button>
             <button class="btn-refresh-logs" title="Refresh logs">↻</button>
             <button class="btn-close-logs" title="Close">✕</button>
           </div>
         </div>
-        <div class="logs-content"></div>
+        <div class="logs-body">
+          <div class="logs-content"></div>
+          <!-- While you're reading or selecting, new output waits behind this. -->
+          <button class="logs-new hidden" title="Show the newest output">New output ↓</button>
+        </div>
       </div>
     </div>
   </template>

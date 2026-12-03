@@ -618,6 +618,12 @@ function createProgramCard(program) {
     refreshLogs(program.id, card);
   });
 
+  card.querySelector('.btn-copy-logs').addEventListener('click', () => {
+    copyText(card.querySelector('.logs-content').textContent); // the lines shown, search applied
+  });
+  card.querySelector('.btn-download-logs').addEventListener('click', () => downloadLogs(program.id));
+  card.querySelector('.logs-new').addEventListener('click', () => loadLogs(program.id, card, { force: true }));
+
   const btnCloseLogs = card.querySelector('.btn-close-logs');
   btnCloseLogs.addEventListener('click', () => {
     card.querySelector('.program-logs').classList.add('hidden');
@@ -876,8 +882,8 @@ async function toggleLogs(id, card) {
     return;
   }
 
-  await loadLogs(id, card);
   logsContainer.classList.remove('hidden');
+  await loadLogs(id, card, { force: true });
   // Live-tail while the panel is open so remote debugging doesn't need manual
   // refreshes (logs still stream to disk server-side).
   startLogPolling(id, card);
@@ -894,9 +900,9 @@ function startLogPolling(id, card) {
       stopLogPolling(card);
       return;
     }
+    // A hidden tab (phone locked, app switched) has nobody reading.
+    if (document.hidden) return;
     await loadLogs(id, card);
-    const searchInput = card.querySelector('.log-search');
-    if (searchInput && searchInput.value) filterLogs(card, searchInput.value);
   }, 2500);
 }
 
@@ -959,36 +965,82 @@ async function setRestartOnCrash(id, enabled, toggleEl) {
   }
 }
 
-async function loadLogs(id, card) {
+const LOG_LINES = 500;
+
+// Local time of day ("14:48:32"): the full ISO timestamp took half of every
+// line on a phone. The download keeps the full timestamps.
+function formatLogTime(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleTimeString([], { hour12: false });
+}
+
+// Is the user selecting text inside `el`? Redrawing would throw the selection away.
+function selectionInside(el) {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.rangeCount && el.contains(sel.anchorNode));
+}
+
+function isScrolledToBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+}
+
+// Fetch and show the latest lines. Polling calls this every few seconds, so it
+// changes nothing when nothing is new, and holds new output back (behind a
+// "New output" button) while someone is selecting text or reading further up,
+// instead of wiping the selection and jumping to the bottom. `force` (opening
+// the panel, ↻, or that button) always shows the newest and scrolls down.
+async function loadLogs(id, card, { force = false } = {}) {
   const logsContent = card.querySelector('.logs-content');
-
+  const newButton = card.querySelector('.logs-new');
   try {
-    const response = await api(`/api/programs/${id}/logs?lines=100`);
+    const response = await api(`/api/programs/${id}/logs?lines=${LOG_LINES}`);
     const logs = await response.json();
-
-    if (logs.length === 0) {
-      logsContent.textContent = 'No logs available';
-      logsContent.setAttribute('data-full-logs', '');
-    } else {
-      const fullText = logs.map(log => `${log.time} ${log.text}`).join('\n');
-      logsContent.textContent = fullText;
-      logsContent.setAttribute('data-full-logs', fullText);
-      // Scroll to bottom
-      logsContent.scrollTop = logsContent.scrollHeight;
+    const fullText = logs.length ? logs.map(log => `${formatLogTime(log.time)} ${log.text}`).join('\n') : '';
+    if (!force && fullText === logsContent.getAttribute('data-full-logs')) return; // nothing new
+    if (!force && logsContent.getAttribute('data-full-logs') !== null &&
+        (selectionInside(logsContent) || !isScrolledToBottom(logsContent))) {
+      newButton.classList.remove('hidden');
+      return;
     }
+    newButton.classList.add('hidden');
+    logsContent.setAttribute('data-full-logs', fullText);
+    const search = card.querySelector('.log-search').value;
+    if (search) filterLogs(card, search);
+    else logsContent.textContent = fullText || 'No logs available';
+    logsContent.scrollTop = logsContent.scrollHeight;
   } catch (error) {
+    if (error.message === 'Unauthorized' || error.message === 'Rate limited') return;
     console.error('Error fetching logs:', error);
-    logsContent.textContent = 'Error loading logs';
-    showToast('Failed to load logs', 'error');
+    if (force) {
+      logsContent.textContent = 'Error loading logs';
+      showToast('Failed to load logs', 'error');
+    }
+  }
+}
+
+// The whole log file from disk (this run and earlier ones), as a download.
+async function downloadLogs(id) {
+  try {
+    const res = await api(`/api/programs/${encodeURIComponent(id)}/logs/download`);
+    if (!res.ok) {
+      showToast(res.status === 404 ? 'No log file yet' : `Download failed (${res.status})`, 'error');
+      return;
+    }
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${id}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast('Download failed', 'error');
   }
 }
 
 async function refreshLogs(id, card) {
-  await loadLogs(id, card);
-  const searchInput = card.querySelector('.log-search');
-  if (searchInput.value) {
-    filterLogs(card, searchInput.value);
-  }
+  await loadLogs(id, card, { force: true });
   showToast('Logs refreshed', 'info', 2000);
 }
 
@@ -997,7 +1049,7 @@ function filterLogs(card, searchTerm) {
   const fullLogs = logsContent.getAttribute('data-full-logs') || '';
 
   if (!searchTerm) {
-    logsContent.textContent = fullLogs;
+    logsContent.textContent = fullLogs || 'No logs available';
     return;
   }
 
