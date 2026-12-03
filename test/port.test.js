@@ -203,3 +203,42 @@ test('port-in-use check: end to end', { skip: !HAS_PROC }, async (t) => {
     await api('POST', '/api/programs/crash-busy/stop');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Optional web health check (program.healthPath)
+// ---------------------------------------------------------------------------
+test('health path: only paths on the program itself', () => {
+  const { isValidHealthPath } = require('../server.js');
+  for (const ok of ['/', '/health', '/api/status?full=1']) assert.ok(isValidHealthPath(ok), ok);
+  for (const bad of ['health', 'http://x/health', '//evil.example/x', '/a b', '', '/' + 'x'.repeat(300), null]) {
+    assert.ok(!isValidHealthPath(bad), String(bad));
+  }
+});
+
+test('health check result handling: unhealthy after 3 failures in a row, notify once, all-clear', () => {
+  const { nextHttpHealth } = require('../server.js');
+  let state = { healthy: null, failures: 0 };
+  const step = (result) => { const r = nextHttpHealth(state, result); state = r.next; return r.event; };
+  assert.strictEqual(step({ status: 200 }), null);
+  assert.strictEqual(state.healthy, true);
+  assert.strictEqual(step({ status: 500 }), null);
+  assert.strictEqual(step({ error: 'connection refused' }), null);
+  assert.strictEqual(state.healthy, true, 'two failures: still healthy');
+  assert.strictEqual(step({ status: 503 }), 'failing');
+  assert.deepStrictEqual([state.healthy, state.failures, state.detail], [false, 3, 'HTTP 503']);
+  assert.strictEqual(step({ status: 503 }), null, 'not repeated');
+  assert.strictEqual(step({ status: 302 }), 'recovered', 'a redirect counts as healthy');
+  assert.strictEqual(state.failures, 0);
+});
+
+test('checkHealthPath: real requests, status or a readable error', async () => {
+  const { checkHealthPath } = require('../server.js');
+  const srv = http.createServer((req, res) => { res.statusCode = req.url === '/health' ? 204 : 500; res.end(); });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  assert.deepStrictEqual(await checkHealthPath(port, '/health'), { status: 204 });
+  assert.deepStrictEqual(await checkHealthPath(port, '/other'), { status: 500 });
+  await new Promise(r => srv.close(r));
+  const refused = await checkHealthPath(port, '/health');
+  assert.match(refused.error, /refused|ECONN|EHOST/);
+});

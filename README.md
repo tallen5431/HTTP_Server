@@ -210,9 +210,12 @@ so, until you start it by hand. The card shows the countdown; **Stop** during
 the countdown cancels the restart. A clean exit (code 0), Stop, Restart
 Manager and shutting the manager down never count as crashes.
 
-To get a notification on your phone when a program crashes, the manager gives
-up, or the manager starts, add one or both of these to
-`/etc/http-server-manager.env` and restart the service:
+To get notifications on your phone, open **⚙ Settings** (behind **⋯ More** on a
+phone): tap **Generate** for a random ntfy topic, **Subscribe in the ntfy app**,
+**Save**, then **Send test**, which reports per channel whether it was
+delivered. Values saved there live in `settings.json` (owner-only, git-ignored)
+and override the environment. You can still set them in
+`/etc/http-server-manager.env` instead and restart the service:
 
 ```bash
 # ntfy: install the ntfy app, subscribe to a hard-to-guess topic name
@@ -231,11 +234,27 @@ You also get a notification when:
   (it never started listening, or it stopped while the process stayed up),
   and an all-clear when it answers again;
 - a disk passes 90% or a device needs a reboot (see Device health below).
+- a program's **health check** fails 3 times in a row, and when it passes
+  again. Set an optional *Health check path* (e.g. `/health`) in a program's
+  Edit dialog: once its port is listening, the manager requests that path
+  every 30 seconds, and anything but a 2xx/3xx answer within 5 seconds counts
+  as a failure. The card shows **unhealthy** with the reason meanwhile.
 
 On public ntfy.sh anyone who knows the topic name can read it, so make it long
 and random (e.g. `openssl rand -hex 12`). Notifications carry the program name
 and exit code only, never log output. Restarting the service sends a
 "Server Manager started" notification, which doubles as a test.
+
+### Backup and restore
+
+**⚙ Settings → Download backup** saves one JSON file with your program list,
+quick commands, device login names and notification settings. It contains
+secrets (passwords in quick commands, webhook URLs), so keep it private.
+**Restore from file…** checks the whole file first (including that every
+program's folder is inside the projects folder) and refuses with the reason
+if anything is off. Before replacing anything it saves the current setup to
+`backups/before-restore-<time>.json` on the server, so a restore can be undone
+by restoring that file.
 
 ### SSH Terminal for tailnet devices
 
@@ -540,6 +559,8 @@ You can configure the server using these environment variables:
 - `MANAGER_DISCORD_WEBHOOK`: Discord webhook URL for crash notifications
 - `MANAGER_DEVICE_SETTINGS_FILE`: Where per-device login names are stored
   (default: `device-settings.json` next to the install)
+- `MANAGER_SETTINGS_FILE`: Where Settings-page values are stored (default: `settings.json`)
+- `MANAGER_BACKUP_DIR`: Where safety copies are saved before a restore (default: `backups/`)
 - `MANAGER_LOG_DIR`: Where per-program logs are mirrored to disk (default: `logs/`)
 - `TAILSCALE_HOSTNAME` / `TS_CERT_DOMAIN`: Tailscale MagicDNS hostname for HTTPS
   program URLs when the `tailscale` CLI isn't available to the manager
@@ -625,6 +646,11 @@ endpoint below requires the `Authorization: Bearer` header** — only
 - `WS /ws/terminal?device=<node id>&user=<optional>&persist=1&command=<quick command id>&rows=&cols=` - SSH terminal to a device (requires the token and a same-origin page)
 
 **System:**
+- `GET /api/settings` - Notification settings (where each value comes from; secrets only as hints) and version/system info
+- `PUT /api/settings/notifications` - Save `{ ntfyUrl?, ntfyToken?, discordWebhook? }` (a missing field is unchanged, an empty one falls back to the env)
+- `POST /api/settings/notifications/test` - Send a test notification; returns per-channel results
+- `GET /api/backup` - Download the backup file
+- `POST /api/backup/restore` - Restore from a backup file's JSON (the current setup is saved to `backups/` first)
 - `GET /api/stats` - Get statistics
 - `GET /api/health` - Health check
 - `POST /api/restart-manager` - Restart the manager process (requires auth). Under systemd it exits with code 75 for systemd to start it again (refused, with the fix, when the unit's `Restart=` wouldn't); outside systemd it starts its own replacement

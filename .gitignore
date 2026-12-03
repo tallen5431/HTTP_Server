@@ -20,3 +20,7 @@ http-server-manager.env
 quick-commands.json
 # Per-device SSH login names / keep-session (see remote-hosts/device-settings.js).
 device-settings.json
+# Settings saved from the web UI; may hold webhook URLs/tokens (see settings.js).
+settings.json
+# Safety copies made before restoring a backup (may hold secrets).
+backups/

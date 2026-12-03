@@ -78,21 +78,28 @@ function createNotifier({
 
   const channels = [ntfy && 'ntfy', discord && 'discord'].filter(Boolean);
 
+  // Resolves to { channel, ok, error? }; never rejects.
   async function send(name, { url, init }) {
     try {
       const res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
-      if (!res.ok) log(`[notify] ${name} answered HTTP ${res.status}; notification not delivered.`);
+      if (res.ok) return { channel: name, ok: true };
+      log(`[notify] ${name} answered HTTP ${res.status}; notification not delivered.`);
+      return { channel: name, ok: false, error: `HTTP ${res.status}` };
     } catch (err) {
-      log(`[notify] ${name} unreachable (${err.name === 'TimeoutError' ? 'timed out' : err.message}).`);
+      const why = err.name === 'TimeoutError' ? 'timed out' : err.message;
+      log(`[notify] ${name} unreachable (${why}).`);
+      return { channel: name, ok: false, error: why };
     }
   }
 
   // event: { title, message?, priority?: 'low'|'default'|'high'|'urgent', tags?: string[] }
+  // Resolves to one { channel, ok, error? } per configured channel (the
+  // Settings page's "Send test" shows them); background callers ignore it.
   function notify(event) {
     const sends = [];
     if (ntfy) sends.push(send('ntfy', buildNtfyRequest(ntfy, ntfyToken, event)));
     if (discord) sends.push(send('Discord', buildDiscordRequest(discord, event)));
-    return Promise.all(sends).then(() => undefined);
+    return Promise.all(sends);
   }
 
   return { channels, notify };

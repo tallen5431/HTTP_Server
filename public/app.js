@@ -742,6 +742,7 @@ function updateProgramCard(card, program) {
     starting: '○ starting…',
     running: '● running',
     crashed: program.exitCode != null ? `✕ crashed (${program.exitCode})` : '✕ crashed',
+    unhealthy: '! unhealthy',
     stopped: '■ stopped'
   }[health] || program.status;
   statusBadge.textContent = badgeText;
@@ -751,6 +752,7 @@ function updateProgramCard(card, program) {
     starting: 'Process running but its port is not responding yet',
     running: 'Process running (no port detected to health-check)',
     crashed: 'Exited unexpectedly — see logs',
+    unhealthy: program.httpHealth ? `Health check ${program.healthPath} failing: ${program.httpHealth.detail}` : 'Health check failing',
     stopped: 'Not running'
   }[health] || '';
 
@@ -1292,6 +1294,7 @@ function openModal(program = null) {
     programNameInput.value = program.name;
     programPathInput.value = program.path || '';
     programUrlInput.value = program.url || '';
+    document.getElementById('programHealthPath').value = program.healthPath || '';
 
     // Load environment variables
     envVarsContainer.innerHTML = '';
@@ -1376,7 +1379,8 @@ async function saveProgram(e) {
     id,
     name,
     path,
-    env
+    env,
+    healthPath: document.getElementById('programHealthPath').value.trim()
   };
 
   if (url) {

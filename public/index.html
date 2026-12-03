@@ -47,6 +47,9 @@
         <button class="btn btn-secondary btn-sm header-more-item" id="btnUpdateManager" title="Update the manager to the latest version">
           <span>⬆</span> Update <span class="update-badge hidden" id="updateBadge"></span>
         </button>
+        <button class="btn btn-secondary btn-sm header-more-item" id="btnSettings" title="Notifications, backup and version">
+          <span>⚙</span> Settings
+        </button>
         <!-- Phones only: the less-used actions above fold away behind this. -->
         <button class="btn btn-light btn-sm header-more-toggle" id="btnMoreActions" aria-expanded="false"
           title="Rediscover, Restart Manager, Import from Git">⋯ More</button>
@@ -239,6 +242,12 @@
           </div>
 
           <div class="form-group">
+            <label for="programHealthPath">Health check path (optional)</label>
+            <input type="text" id="programHealthPath" class="form-input" placeholder="/health" autocapitalize="off" spellcheck="false">
+            <small>Checked every 30s once it's listening; 3 failures in a row mark it unhealthy and notify you</small>
+          </div>
+
+          <div class="form-group">
             <label>Environment Variables</label>
             <div id="envVars">
               <!-- Environment variables will be added here -->
@@ -381,6 +390,67 @@
     </div>
   </div>
 
+  <!-- Settings Modal -->
+  <div class="modal hidden" id="settingsModal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>Settings</h2>
+        <button class="modal-close" id="settingsModalClose">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="settings-section">
+          <h3>Notifications</h3>
+          <p class="settings-status" id="notifyStatus"></p>
+          <div class="form-group">
+            <label for="ntfyUrl">ntfy topic URL</label>
+            <div class="input-row">
+              <input type="text" id="ntfyUrl" class="form-input" placeholder="https://ntfy.sh/your-long-random-topic"
+                autocapitalize="off" autocorrect="off" spellcheck="false">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnGenTopic" title="Make a long random topic name">Generate</button>
+            </div>
+            <small id="ntfyHelp">Install the ntfy app and subscribe to this topic. Anyone who knows the name can read it, so keep it long and random.</small>
+            <a class="settings-link hidden" id="ntfySubscribe" href="#">Subscribe in the ntfy app ↗</a>
+          </div>
+          <div class="form-group">
+            <label for="ntfyToken">ntfy access token <span class="optional">(only for a protected topic)</span></label>
+            <div class="input-row">
+              <input type="password" id="ntfyToken" class="form-input" autocomplete="off" data-lpignore="true">
+              <button type="button" class="settings-remove hidden" id="ntfyTokenRemove">Remove</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="discordWebhook">Discord webhook URL <span class="optional">(optional)</span></label>
+            <div class="input-row">
+              <input type="password" id="discordWebhook" class="form-input" autocomplete="off" data-lpignore="true">
+              <button type="button" class="settings-remove hidden" id="discordWebhookRemove">Remove</button>
+            </div>
+          </div>
+          <div class="settings-actions">
+            <button type="button" class="btn btn-secondary" id="btnTestNotify">Send test</button>
+            <button type="button" class="btn btn-success" id="btnSaveNotify">Save</button>
+          </div>
+          <ul class="settings-results hidden" id="notifyResults"></ul>
+        </section>
+
+        <section class="settings-section">
+          <h3>Backup</h3>
+          <p class="settings-help">One file with your programs, quick commands, device login names and these settings.
+            It contains secrets (passwords in quick commands, webhook URLs), so keep it somewhere private.</p>
+          <div class="settings-actions">
+            <button type="button" class="btn btn-secondary" id="btnDownloadBackup">⬇ Download backup</button>
+            <button type="button" class="btn btn-secondary" id="btnRestoreBackup">Restore from file…</button>
+            <input type="file" id="restoreFile" accept="application/json,.json" class="hidden">
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <h3>About</h3>
+          <dl class="settings-about" id="settingsAbout"></dl>
+        </section>
+      </div>
+    </div>
+  </div>
+
   <!-- Update Manager Modal -->
   <div class="modal hidden" id="updateModal">
     <div class="modal-content">
@@ -430,5 +500,6 @@
   <script src="app.js"></script>
   <script src="terminal.js"></script>
   <script src="update.js"></script>
+  <script src="settings.js"></script>
 </body>
 </html>

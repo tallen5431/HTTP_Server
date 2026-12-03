@@ -1155,6 +1155,11 @@ main {
   color: #b71c1c;
   border: 1px solid #ef9a9a;
 }
+.badge.unhealthy {
+  background: #fff3e0;
+  color: #bf360c;
+  border: 1px solid #ffb74d;
+}
 /* A clean stop isn't an error — mute it so a crash stands out from a stop. */
 .badge.stopped {
   background: #eceff1;
@@ -2466,4 +2471,119 @@ html.terminal-open body {
   background: #fde2e1;
   color: #b71c1c;
   font-weight: 600;
+}
+
+/* Settings */
+.settings-section {
+  padding-bottom: 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid #eee;
+}
+
+.settings-section:last-child {
+  border-bottom: none;
+  margin-bottom: 0;
+}
+
+.settings-section h3 {
+  font-size: 1.05rem;
+  color: #333;
+  margin-bottom: 8px;
+}
+
+.settings-status,
+.settings-help {
+  color: #555;
+  font-size: 0.9rem;
+  margin-bottom: 12px;
+}
+
+.input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.input-row .form-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.optional {
+  color: #888;
+  font-weight: normal;
+  font-size: 0.85em;
+}
+
+.settings-link {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 0.9rem;
+  color: #1565c0;
+}
+
+.settings-link.hidden,
+.settings-remove.hidden,
+.settings-results.hidden {
+  display: none;
+}
+
+.settings-remove {
+  background: none;
+  border: none;
+  color: #c62828;
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.settings-results {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  background: #f6f8fa;
+  border-radius: 6px;
+  font-size: 0.88rem;
+}
+
+.settings-results li.ok { color: #2e7d32; }
+.settings-results li.bad { color: #c62828; }
+
+.settings-about {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 14px;
+  font-size: 0.9rem;
+}
+
+.settings-about dt {
+  color: #777;
+}
+
+.settings-about dd {
+  color: #333;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .settings-about {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .settings-about dd {
+    margin-bottom: 6px;
+  }
+
+  .settings-actions .btn {
+    flex: 1 1 auto;
+  }
 }

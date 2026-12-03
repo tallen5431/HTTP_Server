@@ -14,6 +14,7 @@ const deviceSettings = require('./remote-hosts/device-settings');
 const deviceHealth = require('./remote-hosts/health');
 const { planRestart } = require('./restart-policy');
 const { createNotifier } = require('./notify');
+const settingsStore = require('./settings');
 const { findPortListener, isPortListening } = require('./port-check');
 const { createUpdater, run: runCommand } = require('./self-update');
 
@@ -55,12 +56,17 @@ const TERMINAL_POLICY = remoteHosts.terminalPolicy({
   setting: process.env.MANAGER_SSH_TERMINAL
 });
 
-// Optional phone notifications (ntfy and/or Discord). See notify.js.
-let notifier = createNotifier({
-  ntfyUrl: process.env.MANAGER_NTFY_URL || '',
-  ntfyToken: process.env.MANAGER_NTFY_TOKEN || '',
-  discordWebhook: process.env.MANAGER_DISCORD_WEBHOOK || ''
-});
+// Settings changed from the web UI (settings.json, owner-only). See settings.js.
+const SETTINGS_FILE = process.env.MANAGER_SETTINGS_FILE || path.resolve(__dirname, 'settings.json');
+
+// Optional phone notifications (ntfy and/or Discord). See notify.js. The
+// Settings page overrides the MANAGER_NTFY_* / MANAGER_DISCORD_WEBHOOK
+// environment variables; saving there rebuilds the notifier.
+function buildNotifier() {
+  const { config } = settingsStore.effectiveNotificationConfig(settingsStore.loadSettings(SETTINGS_FILE));
+  return createNotifier(config);
+}
+let notifier = buildNotifier();
 
 // Saved per-device terminal commands. Owner-only and git-ignored, since
 // commands can include passwords. See remote-hosts/quick-commands.js.
@@ -103,7 +109,8 @@ function mergeExistingProgramOverrides(newProgram, existingProgram) {
     'preferTailscale',
     'omitPortInUrl',
     'autostart',
-    'restartOnCrash'
+    'restartOnCrash',
+    'healthPath'
   ];
 
   for (const key of preserveWhenUnset) {
@@ -341,6 +348,11 @@ function validateConfig(config) {
     if (program.url && typeof program.url !== 'string') {
       console.warn(`Program "${program.id}" has a non-string url; this will be ignored.`);
       delete program.url;
+    }
+
+    if (program.healthPath !== undefined && !isValidHealthPath(program.healthPath)) {
+      console.warn(`Program "${program.id}" has an invalid healthPath (must start with "/"); this will be ignored.`);
+      delete program.healthPath;
     }
 
     // Validate autostart / restartOnCrash if present (should be boolean)
@@ -645,6 +657,10 @@ function getProgramStatus(programId, config, urlContext = null) {
     health = 'stopped';
   }
 
+  // The optional web health check (program.healthPath) overrides "listening".
+  const httpHealth = isRunning && program.healthPath ? (proc.httpHealth || { healthy: null }) : null;
+  if (httpHealth && httpHealth.healthy === false) health = 'unhealthy';
+
   return {
     id: program.id,
     name: program.name,
@@ -654,6 +670,8 @@ function getProgramStatus(programId, config, urlContext = null) {
     exitCode: !isRunning && exit ? (exit.signal ? `signal ${exit.signal}` : exit.code) : null,
     autostart: Boolean(program.autostart),
     restartOnCrash: Boolean(program.restartOnCrash),
+    healthPath: program.healthPath || null,
+    httpHealth,
     restart: restartStatus(programId),
     url: generateProgramUrl(program, config, proc && proc.actualPort, urlContext),
     urls: generateProgramUrls(program, config, proc && proc.actualPort),
@@ -926,12 +944,104 @@ function trackNotAnswering(programId, proc, program, port, ok) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Optional web health check (program.healthPath, e.g. "/health")
+// ---------------------------------------------------------------------------
+// A port can accept connections while the app behind it is broken. With a
+// health path set, every HTTP_CHECK_INTERVAL_MS (once the port is listening)
+// the manager GETs it; a 2xx/3xx within the timeout is healthy. After
+// HTTP_FAILS_UNHEALTHY failures in a row the card shows "unhealthy" and one
+// notification goes out, with an all-clear when it passes again.
+const HTTP_CHECK_INTERVAL_MS = 30 * 1000;
+const HTTP_CHECK_TIMEOUT_MS = 5000;
+const HTTP_FAILS_UNHEALTHY = 3;
+
+// A path on the program itself, never a URL to somewhere else.
+function isValidHealthPath(p) {
+  return typeof p === 'string' && p.length <= 200 && /^\/[^\s]*$/.test(p) && !p.startsWith('//');
+}
+
+function httpGetStatus(host, port, pathName) {
+  return new Promise((resolve) => {
+    const req = http.get({ host, port: Number(port), path: pathName, timeout: HTTP_CHECK_TIMEOUT_MS }, (res) => {
+      res.resume(); // the body doesn't matter
+      resolve({ status: res.statusCode });
+    });
+    req.on('timeout', () => { req.destroy(); resolve({ error: `no answer within ${HTTP_CHECK_TIMEOUT_MS / 1000}s` }); });
+    req.on('error', (err) => resolve({ error: err.code === 'ECONNREFUSED' ? 'connection refused' : err.message, code: err.code }));
+  });
+}
+
+async function checkHealthPath(port, pathName) {
+  let result = await httpGetStatus('127.0.0.1', port, pathName);
+  // A program bound only to its LAN/Tailscale address refuses on 127.0.0.1.
+  if (result.code === 'ECONNREFUSED') {
+    const lan = getLanIpAddress();
+    if (lan) result = await httpGetStatus(lan, port, pathName);
+  }
+  return result;
+}
+
+// One check's result folded into the running state. Pure, for the tests:
+// healthy stays as it was (null at first) until HTTP_FAILS_UNHEALTHY failures in
+// a row; `event` says when to notify.
+function nextHttpHealth(prev, result, now = new Date()) {
+  const ok = result.status >= 200 && result.status < 400;
+  const detail = result.status ? `HTTP ${result.status}` : result.error;
+  const failures = ok ? 0 : (prev.failures || 0) + 1;
+  const healthy = ok ? true : failures >= HTTP_FAILS_UNHEALTHY ? false : prev.healthy;
+  const event = healthy === false && prev.healthy !== false ? 'failing'
+    : healthy === true && prev.healthy === false ? 'recovered' : null;
+  return { next: { healthy, failures, detail, checkedAt: now.toISOString() }, event };
+}
+
+async function httpHealthCheck(programId, proc) {
+  const config = getConfigSafe();
+  const program = config && config.programs.find(p => p.id === programId);
+  if (!program || !program.healthPath) { proc.httpHealth = null; return; }
+  const port = proc.actualPort || (program.env && (program.env.PORT || program.env.port));
+  if (!port || proc.reachable !== true) return; // not listening yet: "not answering" covers that
+  if (proc.httpCheckInFlight || Date.now() - (proc.lastHttpCheckAt || 0) < HTTP_CHECK_INTERVAL_MS) return;
+  proc.httpCheckInFlight = true;
+  proc.lastHttpCheckAt = Date.now();
+  let result;
+  try {
+    result = await checkHealthPath(port, program.healthPath);
+  } finally {
+    proc.httpCheckInFlight = false;
+  }
+  if (!proc.isRunning) return;
+
+  const prev = proc.httpHealth || { healthy: null, failures: 0 };
+  const { next, event } = nextHttpHealth(prev, result);
+  proc.httpHealth = next;
+  if (next.healthy !== prev.healthy) scheduleBroadcast();
+  const { detail, failures } = next;
+
+  const name = program.name || programId;
+  if (event === 'failing') {
+    appendProgramLog(programId, `[system] Health check ${program.healthPath} failing (${detail})`);
+    notifier.notify({
+      title: `${name} health check failing`,
+      message: `GET ${program.healthPath} on port ${port}: ${detail} (${failures} checks in a row).`,
+      priority: 'high',
+      tags: ['warning']
+    });
+  } else if (event === 'recovered') {
+    appendProgramLog(programId, `[system] Health check ${program.healthPath} OK again`);
+    notifier.notify({ title: `${name} health check OK again`, message: `GET ${program.healthPath}: ${detail}.`, priority: 'low', tags: ['white_check_mark'] });
+  }
+}
+
 let healthProbeTimer = null;
 function startHealthProbes() {
   if (healthProbeTimer) return;
   healthProbeTimer = setInterval(() => {
     for (const [id, proc] of processes.entries()) {
-      if (proc.isRunning) probeAndUpdate(id);
+      if (proc.isRunning) {
+        probeAndUpdate(id);
+        httpHealthCheck(id, proc);
+      }
     }
   }, 5000);
   if (healthProbeTimer.unref) healthProbeTimer.unref();
@@ -1044,7 +1154,8 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
+// Room for a restored backup (config + quick commands + settings).
+app.use(express.json({ limit: '2mb' }));
 app.use(express.static('public'));
 
 // xterm.js for the SSH terminal, served from node_modules because the CSP only
@@ -1337,6 +1448,162 @@ app.put('/api/quick-commands/:deviceId', (req, res) => {
     res.json({ success: true, commands });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Settings page
+// ---------------------------------------------------------------------------
+async function settingsPayload() {
+  const settings = settingsStore.loadSettings(SETTINGS_FILE);
+  const { config, sources } = settingsStore.effectiveNotificationConfig(settings);
+  const [version, restart] = await Promise.all([
+    updater.status().catch(() => ({})),
+    managerRestartInfo().catch(() => null)
+  ]);
+  return {
+    notifications: {
+      channels: notifier.channels,
+      ntfyUrl: config.ntfyUrl || '',
+      ntfyTokenHint: settingsStore.hint(config.ntfyToken),
+      discordWebhookHint: settingsStore.hint(config.discordWebhook, 6),
+      sources
+    },
+    about: {
+      version: version.current || null,
+      branch: version.branch || null,
+      node: process.version,
+      hostname: require('os').hostname(),
+      uptimeSec: Math.round(process.uptime()),
+      terminalEnabled: TERMINAL_POLICY.enabled,
+      restart
+    }
+  };
+}
+
+app.get('/api/settings', async (req, res) => {
+  res.json(await settingsPayload());
+});
+
+// Body: { ntfyUrl?, ntfyToken?, discordWebhook? }; a missing field stays as
+// it is, an empty one goes back to the environment's value.
+app.put('/api/settings/notifications', requireApiToken, async (req, res) => {
+  try {
+    settingsStore.updateNotificationSettings(SETTINGS_FILE, req.body || {});
+  } catch (err) {
+    return res.status(400).json({ success: false, error: err.message });
+  }
+  notifier = buildNotifier();
+  res.json({ success: true, ...(await settingsPayload()) });
+});
+
+app.post('/api/settings/notifications/test', requireApiToken, async (req, res) => {
+  if (!notifier.channels.length) {
+    return res.status(400).json({ success: false, error: 'No notification channel is set up yet.' });
+  }
+  const results = await notifier.notify({
+    title: 'Test from Server Manager',
+    message: `If you can read this, notifications from ${require('os').hostname()} work.`,
+    priority: 'default',
+    tags: ['bell']
+  });
+  res.json({ success: results.every(r => r.ok), results });
+});
+
+// ---------------------------------------------------------------------------
+// Backup and restore
+// ---------------------------------------------------------------------------
+// One JSON file with everything set up through the UI: the program list
+// (config.json), quick commands, per-device settings and Settings-page values.
+// Secrets inside (RCON passwords, webhook URLs) mean it should be kept private.
+const BACKUP_KIND = 'http-server-manager-backup';
+const BACKUP_DIR = process.env.MANAGER_BACKUP_DIR || path.resolve(__dirname, 'backups');
+
+function buildBackup() {
+  const { readJsonFile } = require('./remote-hosts/json-file');
+  return {
+    kind: BACKUP_KIND,
+    version: 1,
+    createdAt: new Date().toISOString(),
+    hostname: require('os').hostname(),
+    config: loadConfig(),
+    quickCommands: quickCommands.loadQuickCommands(QUICK_COMMANDS_FILE),
+    deviceSettings: deviceSettings.loadDeviceSettings(DEVICE_SETTINGS_FILE),
+    settings: readJsonFile(SETTINGS_FILE, {})
+  };
+}
+
+app.get('/api/backup', (req, res) => {
+  const day = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Disposition', `attachment; filename="server-manager-backup-${day}.json"`);
+  res.type('application/json').send(JSON.stringify(buildBackup(), null, 2));
+});
+
+// Checks the whole bundle before touching anything; returns cleaned sections.
+function validateBackup(bundle) {
+  if (!bundle || typeof bundle !== 'object' || bundle.kind !== BACKUP_KIND) {
+    throw new Error("That file isn't a Server Manager backup.");
+  }
+  if (bundle.version !== 1) throw new Error(`This backup is version ${bundle.version}; this manager reads version 1.`);
+  const config = JSON.parse(JSON.stringify(bundle.config || {}));
+  validateConfig(config);
+  if (!ALLOW_EXTERNAL_PATHS) {
+    const outside = config.programs.filter(p => !isInsideProjectsDir(p.path)).map(p => `${p.id} (${p.path})`);
+    if (outside.length) {
+      throw new Error(`These programs' folders aren't inside the projects folder (${PROJECTS_DIR}): ${outside.join(', ')}. ` +
+        'Move them there or set MANAGER_ALLOW_EXTERNAL_PATHS=1.');
+    }
+  }
+  const quick = {};
+  for (const [id, list] of Object.entries(bundle.quickCommands || {})) {
+    if (!quickCommands.isValidDeviceId(id)) throw new Error(`Invalid device id in quick commands: ${id}`);
+    const clean = quickCommands.normalizeCommandList(list);
+    if (clean.length) quick[id] = clean;
+  }
+  const devices = {};
+  for (const [id, entry] of Object.entries(bundle.deviceSettings || {})) {
+    if (!quickCommands.isValidDeviceId(id)) throw new Error(`Invalid device id in device settings: ${id}`);
+    if (entry && entry.user && !remoteHosts.isValidSshUser(entry.user)) throw new Error(`Invalid login name for ${id}.`);
+    devices[id] = entry;
+  }
+  const notifications = (bundle.settings && bundle.settings.notifications) || {};
+  for (const key of Object.keys(settingsStore.NOTIFICATION_ENV)) {
+    if (notifications[key] !== undefined) settingsStore.checkNotificationValue(key, String(notifications[key] || '').trim());
+  }
+  return { config, quick, devices, notifications };
+}
+
+// Body: a backup file's JSON. Saves the current state to backups/ first.
+app.post('/api/backup/restore', requireApiToken, (req, res) => {
+  let clean;
+  try {
+    clean = validateBackup(req.body);
+  } catch (err) {
+    return res.status(400).json({ success: false, error: err.message });
+  }
+  try {
+    const { writeJsonFile } = require('./remote-hosts/json-file');
+    const safety = path.join(BACKUP_DIR, `before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+    writeJsonFile(safety, buildBackup());
+
+    backupConfigFile();
+    writeConfigFile(clean.config);
+    cachedConfig = null;
+    writeJsonFile(QUICK_COMMANDS_FILE, clean.quick);
+    writeJsonFile(DEVICE_SETTINGS_FILE, {});
+    for (const [id, entry] of Object.entries(clean.devices)) deviceSettings.setDeviceSettings(DEVICE_SETTINGS_FILE, id, entry);
+    // Settings: exactly what the backup had (missing fields go back to the env).
+    settingsStore.updateNotificationSettings(SETTINGS_FILE, {
+      ntfyUrl: clean.notifications.ntfyUrl || '',
+      ntfyToken: clean.notifications.ntfyToken || '',
+      discordWebhook: clean.notifications.discordWebhook || ''
+    });
+    notifier = buildNotifier();
+    console.log(`[manager] Restored a backup (${clean.config.programs.length} programs); previous state saved to ${safety}`);
+    broadcastStatus();
+    res.json({ success: true, programs: clean.config.programs.length, savedPrevious: path.basename(safety) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: `Restore failed part-way: ${err.message}. The previous state is in ${BACKUP_DIR}.` });
   }
 });
 
@@ -2711,6 +2978,16 @@ app.put('/api/programs/:id', requireApiToken, (req, res) => {
     if (updates.env !== undefined) program.env = updates.env;
     // Allow toggling autostart from the UI.
     if (updates.autostart !== undefined) program.autostart = Boolean(updates.autostart);
+    if (updates.healthPath !== undefined) {
+      const hp = String(updates.healthPath || '').trim();
+      if (hp && !isValidHealthPath(hp)) {
+        return res.status(400).json({ success: false, error: 'Health check path must start with "/", e.g. /health.' });
+      }
+      if (hp) program.healthPath = hp;
+      else delete program.healthPath;
+      const running = processes.get(programId);
+      if (running) { running.httpHealth = null; running.lastHttpCheckAt = 0; }
+    }
     if (updates.restartOnCrash !== undefined) {
       program.restartOnCrash = Boolean(updates.restartOnCrash);
       // Turning it off also drops a restart that was about to fire.
@@ -2781,6 +3058,14 @@ app.post('/api/programs', requireApiToken, (req, res) => {
     // Ensure env object exists
     if (!newProgram.env) {
       newProgram.env = {};
+    }
+    if (newProgram.healthPath !== undefined) {
+      const hp = String(newProgram.healthPath || '').trim();
+      if (hp && !isValidHealthPath(hp)) {
+        return res.status(400).json({ success: false, error: 'Health check path must start with "/", e.g. /health.' });
+      }
+      if (hp) newProgram.healthPath = hp;
+      else delete newProgram.healthPath;
     }
 
     // Add new program
@@ -3196,6 +3481,9 @@ function __setNotifierForTests(n) { notifier = n; }
 
 module.exports = {
   trackNotAnswering,
+  isValidHealthPath,
+  nextHttpHealth,
+  checkHealthPath,
   __setNotifierForTests,
   runRediscovery,
   deriveRepoFolderName,
