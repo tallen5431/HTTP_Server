@@ -97,12 +97,13 @@ needs_install() {
 
 # npm ci installs exactly what package-lock.json lists and never rewrites it
 # (npm install can reformat it for the local npm version, which then blocks
-# the next git pull). Plain install only without a lockfile.
+# the next git pull). Plain install only without a lockfile. --omit=dev skips
+# what only the test suite needs (a headless browser library).
 npm_install_deps() {
   if [ -f "$SCRIPT_DIR/package-lock.json" ]; then
-    npm ci --no-audit --no-fund
+    npm ci --omit=dev --no-audit --no-fund
   else
-    npm install --no-audit --no-fund
+    npm install --omit=dev --no-audit --no-fund
   fi
 }
 
@@ -130,7 +131,7 @@ EOF
    permission in $SCRIPT_DIR.
 
    Fix the cause and re-run, or install dependencies manually with:
-     cd "$SCRIPT_DIR" && npm ci
+     cd "$SCRIPT_DIR" && npm ci --omit=dev
 EOF
     exit 1
   fi

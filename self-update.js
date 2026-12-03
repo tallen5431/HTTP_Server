@@ -49,7 +49,8 @@ function npmCommand() {
 function createUpdater({
   cwd,
   git = (args, opts) => run('git', args, { cwd, ...opts }),
-  installDeps = () => run(npmCommand(), ['ci', '--no-audit', '--no-fund'], { cwd, timeout: 10 * 60 * 1000 }),
+  // --omit=dev: the browser library the tests use has no business on a server.
+  installDeps = () => run(npmCommand(), ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd, timeout: 10 * 60 * 1000 }),
   // Loads server.js without starting it (it only listens when run directly).
   smokeTest = () => run(process.execPath, ['-e', "require('./server.js')"], { cwd, timeout: 30000 }),
   log = () => {}

@@ -178,7 +178,7 @@ if [ "$DRY_RUN" -eq 0 ]; then
   if [ ! -d "$SCRIPT_DIR/node_modules/express" ] || [ ! -d "$SCRIPT_DIR/node_modules/ws" ]; then
     echo "📦 Installing dependencies first..."
     # npm ci: install exactly the lockfile, without rewriting it (see start-manager.sh).
-    (cd "$SCRIPT_DIR" && if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi)
+    (cd "$SCRIPT_DIR" && if [ -f package-lock.json ]; then npm ci --omit=dev --no-audit --no-fund; else npm install --omit=dev --no-audit --no-fund; fi)
     echo
   fi
 

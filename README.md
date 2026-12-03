@@ -820,6 +820,22 @@ The tests cover the security- and correctness-critical helpers: git-URL
 validation, repo-folder sanitizing, the projects-folder path guard, port
 detection (including the "don't latch onto a logged dependency address" case),
 and `Start.sh` parsing (including the `${PORT:-8080}` default form).
+Most features also have end-to-end tests that start the real manager with
+stand-in `tailscale`, `ssh` and notification servers.
+
+Browser checks of the dashboard on an emulated phone and a desktop (layout,
+log selection, the terminal's touch scrolling and password field, dark mode)
+live in `browser-tests/` and need Playwright's Chromium once:
+
+```bash
+npx playwright install chromium
+npm run test:browser
+```
+
+GitHub Actions runs both on every pull request (unit tests on Node 18, 20 and
+22; browser tests on Node 22). Servers don't need the browser library:
+`start-manager.sh`, `install-service.sh` and the in-app updater install with
+`npm ci --omit=dev`.
 
 ## License
 
