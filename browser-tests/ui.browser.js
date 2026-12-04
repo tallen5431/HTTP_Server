@@ -196,6 +196,27 @@ test('dashboard in the browser', async (t) => {
     assert.ok(named.includes('http://manager-box.tail.ts.net:18099/'), JSON.stringify(named));
   });
 
+  await t.test('a dropped live connection comes back as soon as the page is shown again', async () => {
+    const page = await (await browser.newContext({ ...devices['Pixel 7'] })).newPage();
+    await signIn(page, manager.url);
+    await page.waitForFunction(() => document.getElementById('wsStatusText').textContent === 'Connected');
+    // As when the phone drops it in the background: the server side goes away.
+    await page.evaluate(() => { ws.onclose({ code: 1006 }); ws.onclose = null; ws.close(); });
+    assert.strictEqual(await page.textContent('#wsStatusText'), 'Reconnecting…');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => document.getElementById('wsStatusText').textContent === 'Connected', null, { timeout: 2000 });
+
+    // Looks open but has been silent (the network changed in the background):
+    // replaced on return, without a reload.
+    await page.evaluate(() => { window.__oldWs = ws; lastWsMessageAt = Date.now() - 60000; });
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => ws !== window.__oldWs && ws.readyState === WebSocket.OPEN &&
+      document.getElementById('wsStatusText').textContent === 'Connected', null, { timeout: 3000 });
+    // A fresh, quiet-for-a-moment connection is left alone.
+    await page.evaluate(() => { window.__oldWs = ws; document.dispatchEvent(new Event('visibilitychange')); });
+    assert.strictEqual(await page.evaluate(() => ws === window.__oldWs), true);
+  });
+
   await t.test('dark mode follows the system setting', async () => {
     const page = await (await browser.newContext({ ...devices['Pixel 7'], colorScheme: 'dark' })).newPage();
     await page.goto(manager.url);

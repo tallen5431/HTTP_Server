@@ -3625,7 +3625,27 @@ async function startServer() {
     }
   });
 
+  // Phones drop connections without a goodbye (screen off, Wi-Fi <-> mobile
+  // data): ping every 30 s and drop sockets that didn't answer the last one,
+  // so dead ones don't pile up (and dead terminals end their ssh session).
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.isAlive === false) { client.terminate(); continue; }
+      client.isAlive = false;
+      try { client.ping(); } catch (_) { /* closing */ }
+      // Pages can't see pings, so status pages also get a message they can:
+      // a page that hears nothing for a while knows its connection is dead.
+      if (wsClients.has(client)) {
+        try { client.send('{"type":"ping"}'); } catch (_) { /* closing */ }
+      }
+    }
+  }, Number(process.env.MANAGER_WS_PING_MS) || 30 * 1000); // shorter only in tests
+  if (heartbeat.unref) heartbeat.unref();
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', (ws, req) => {
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
     // The WS upgrade bypasses the Express middleware stack, so apply the same
     // Host-header allowlist here (DNS-rebinding defense) — otherwise a rebound
     // page could open a socket and read status even in no-auth mode.

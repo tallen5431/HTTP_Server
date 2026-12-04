@@ -127,3 +127,31 @@ test('a slow tailscale command never holds up requests', async (t) => {
   assert.ok(later.urls.some(u => u.url === 'http://box.tail.ts.net:18123'), JSON.stringify(later.urls));
   assert.ok(later.ms < 1000);
 });
+
+test('status pages get a "still here" message they can see, so a dead connection is noticed', async (t) => {
+  const WebSocket = require('ws');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-ping-'));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ programs: [] }));
+  const port = await freePort();
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    cwd: path.join(__dirname, '..'),
+    env: {
+      ...process.env, PORT: String(port), MANAGER_HOST: '127.0.0.1', MANAGER_API_TOKEN: 'tok', MANAGER_WS_PING_MS: '300',
+      CONFIG_FILE: path.join(dir, 'config.json'), PROJECTS_DIR: dir, MANAGER_LOG_DIR: path.join(dir, 'logs'),
+      MANAGER_QUICK_COMMANDS_FILE: path.join(dir, 'qc.json'), MANAGER_DEVICE_SETTINGS_FILE: path.join(dir, 'ds.json'),
+      MANAGER_SETTINGS_FILE: path.join(dir, 'settings.json')
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let output = '';
+  child.stdout.on('data', (d) => { output += d; });
+  t.after(() => { child.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (let i = 0; i < 100 && !output.includes('Server listening'); i++) await new Promise(r => setTimeout(r, 100));
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`, ['manager', `bearer.${Buffer.from('tok').toString('base64url')}`]);
+  const types = [];
+  ws.on('message', (m) => types.push(JSON.parse(m).type));
+  await new Promise(r => setTimeout(r, 1000));
+  ws.close();
+  assert.strictEqual(types[0], 'status');
+  assert.ok(types.filter(x => x === 'ping').length >= 2, JSON.stringify(types));
+});

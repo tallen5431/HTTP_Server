@@ -1,5 +1,10 @@
 // WebSocket connection
 let ws = null;
+let wsOpenedAt = 0;        // when the current socket was created
+let lastWsMessageAt = 0;   // last message on it (the server pings every 30 s)
+const WS_CONNECT_TIMEOUT_MS = 8000;
+const WS_QUIET_ON_RETURN_MS = 40000; // back on the page: quieter than this = dead
+const WS_QUIET_MAX_MS = 75000;       // on screen: two missed pings = dead
 let reconnectTimeout = null;
 // Set right before an intentional ws.close() (login/logout) so onclose doesn't
 // schedule a reconnect for a socket we closed on purpose.
@@ -408,6 +413,14 @@ function connectWebSocket() {
     console.error('WebSocket construction failed:', err);
     return;
   }
+  wsOpenedAt = Date.now();
+  lastWsMessageAt = Date.now();
+  // Right after the phone wakes up, a connection attempt can hang for minutes
+  // before the browser gives up: give up sooner and try again.
+  const attempt = ws;
+  setTimeout(() => {
+    if (ws === attempt && attempt.readyState === WebSocket.CONNECTING) attempt.close();
+  }, WS_CONNECT_TIMEOUT_MS);
 
   ws.onopen = () => {
     console.log('WebSocket connected');
@@ -423,7 +436,9 @@ function connectWebSocket() {
   };
 
   ws.onmessage = (event) => {
+    lastWsMessageAt = Date.now();
     const message = JSON.parse(event.data);
+    if (message.type === 'ping') return; // the server's "still here"
 
     if (message.type === 'status') {
       updateProgramsDisplay(message.data);
@@ -456,9 +471,51 @@ function connectWebSocket() {
     }
 
     // Attempt to reconnect after 3 seconds
+    wsStatusText.textContent = 'Reconnecting…';
     reconnectTimeout = setTimeout(connectWebSocket, 3000);
   };
 }
+
+// Back to the page (phone unlocked, tab switched back, network changed):
+// browsers pause timers in the background and phones drop connections
+// silently, so check at once instead of waiting for the retry timer, and
+// refresh the list in case something changed meanwhile.
+//
+// A connection can also look open but be dead (the phone's network changed
+// while the page was in the background): the server says "still here" every
+// 30 s, so one that has been quiet for longer is replaced.
+function socketLooksDead(quietMs) {
+  if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return true;
+  if (ws.readyState === WebSocket.CONNECTING) return Date.now() - wsOpenedAt > 3000;
+  return Date.now() - lastWsMessageAt > quietMs;
+}
+
+function replaceSocket() {
+  if (ws) {
+    const old = ws;
+    old.onopen = old.onmessage = old.onclose = old.onerror = null;
+    try { old.close(); } catch (_) { /* already gone */ }
+  }
+  wsStatus.classList.remove('connected');
+  wsStatus.classList.add('disconnected');
+  wsStatusText.textContent = 'Reconnecting…';
+  connectWebSocket();
+}
+
+function reconnectIfNeeded() {
+  if (document.visibilityState !== 'visible') return;
+  if (authEnabled && !apiToken) return; // signed out: the login form handles it
+  if (socketLooksDead(WS_QUIET_ON_RETURN_MS)) replaceSocket();
+  fetchPrograms();
+}
+document.addEventListener('visibilitychange', reconnectIfNeeded);
+window.addEventListener('online', reconnectIfNeeded);
+window.addEventListener('pageshow', (e) => { if (e.persisted) reconnectIfNeeded(); });
+// While the page is on screen: catch a connection that died quietly.
+setInterval(() => {
+  if (document.visibilityState !== 'visible' || !ws || (authEnabled && !apiToken)) return;
+  if (ws.readyState === WebSocket.OPEN && socketLooksDead(WS_QUIET_MAX_MS)) replaceSocket();
+}, 15000);
 
 // Fetch programs from API
 async function fetchPrograms() {
