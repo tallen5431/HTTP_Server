@@ -5,7 +5,8 @@ const fs = require('fs');
 const net = require('net');
 const crypto = require('crypto');
 const path = require('path');
-const { spawn, execSync } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { createAssetServer } = require('./static-assets');
 const express = require('express');
 const WebSocket = require('ws');
 const remoteHosts = require('./remote-hosts');
@@ -426,39 +427,59 @@ function validateConfig(config) {
   return true;
 }
 
-// Memoized result of `tailscale status --json`. This lookup shells out to a
-// subprocess, and it is called for every program on every status broadcast
-// (which fire on each health-probe reachability flip, ~every few seconds). Doing
-// it synchronously and uncached meant N subprocesses per broadcast, and — worse —
-// if `tailscaled` was slow or wedged the untimed execSync blocked the event loop
-// and froze the whole manager. Cache the DNS name for TS_LOOKUP_TTL_MS and bound
-// the subprocess with a hard timeout so it can never wedge the server.
+// The machine's MagicDNS name (`tailscale status --json`) and the ports
+// `tailscale serve` proxies (`tailscale serve status --json`) go into every
+// program's URLs. Both lookups run the tailscale CLI, which can take seconds
+// when tailscaled is busy (e.g. a peer just woke up), so they never run while
+// a request waits: callers get the last known answer at once, and a stale one
+// is refreshed in the background (asynchronously, bounded by a timeout); a
+// change re-broadcasts the status so open pages pick it up.
 const TS_LOOKUP_TTL_MS = 60 * 1000;
-let tsHostnameCache = { value: null, at: 0 };
+const TS_LOOKUP_TIMEOUT_MS = 5000;
+
+function createBackgroundLookup(run, parse, initial) {
+  const state = { value: initial, at: 0, inFlight: false, generation: 0 };
+  function refresh() {
+    if (state.inFlight) return;
+    state.inFlight = true;
+    const generation = state.generation;
+    run((err, stdout) => {
+      state.inFlight = false;
+      if (generation !== state.generation) return; // replaced meanwhile (tests)
+      let value = initial;
+      if (!err) { try { value = parse(stdout); } catch (_) { value = initial; } }
+      const changed = JSON.stringify(serializeLookup(value)) !== JSON.stringify(serializeLookup(state.value));
+      state.value = value;
+      state.at = Date.now();
+      if (changed && state.at) setImmediate(() => { try { broadcastStatus(); } catch (_) { /* not ready yet */ } });
+    });
+  }
+  return {
+    get() {
+      if (!state.at || Date.now() - state.at >= TS_LOOKUP_TTL_MS) refresh();
+      return state.value;
+    },
+    refresh,
+    set(value) { state.generation++; state.inFlight = false; state.value = value; state.at = value === null ? 0 : Date.now(); }
+  };
+}
+function serializeLookup(v) { return v instanceof Map ? [...v.entries()] : v; }
+
+function runTailscaleJson(args) {
+  return (done) => {
+    execFile('tailscale', args, { timeout: TS_LOOKUP_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => done(err, stdout));
+  };
+}
+
+const tsDnsName = createBackgroundLookup(runTailscaleJson(['status', '--json']), (stdout) => {
+  const status = JSON.parse(stdout);
+  const dnsName = status && status.Self && status.Self.DNSName;
+  return dnsName ? dnsName.replace(/\.$/, '') : null;
+}, null);
 
 function resolveTailscaleDnsName() {
-  const now = Date.now();
-  if (tsHostnameCache.at && (now - tsHostnameCache.at) < TS_LOOKUP_TTL_MS) {
-    return tsHostnameCache.value;
-  }
-  let value = null;
-  try {
-    const status = JSON.parse(execSync('tailscale status --json', {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,        // never let a hung `tailscale` CLI block the event loop
-      killSignal: 'SIGKILL',
-      maxBuffer: 4 * 1024 * 1024
-    }));
-    const dnsName = status && status.Self && status.Self.DNSName;
-    if (dnsName) value = dnsName.replace(/\.$/, '');
-  } catch (err) {
-    // Tailscale is optional (not installed / not up / timed out) — cache the miss
-    // too so we don't re-spawn the CLI on every broadcast while it's unavailable.
-    value = null;
-  }
-  tsHostnameCache = { value, at: now };
-  return value;
+  return tsDnsName.get();
 }
 
 // Which local ports `tailscale serve` is proxying, and at what public URL.
@@ -473,58 +494,44 @@ function resolveTailscaleDnsName() {
 //
 // Shaped and bounded exactly like resolveTailscaleDnsName above: same TTL, same
 // hard timeout, misses cached, so a missing or wedged CLI costs nothing.
-let tsServeCache = { value: null, at: 0 };
-
-function getTailscaleServeMap() {
-  const now = Date.now();
-  if (tsServeCache.at && (now - tsServeCache.at) < TS_LOOKUP_TTL_MS) {
-    return tsServeCache.value;
-  }
-
+function parseServeMap(stdout) {
+  const conf = JSON.parse(stdout);
   const map = new Map();   // local port (string) -> { host, port, path }
-  try {
-    const conf = JSON.parse(execSync('tailscale serve status --json', {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,
-      killSignal: 'SIGKILL',
-      maxBuffer: 4 * 1024 * 1024
-    }));
+  // ServeConfig.Web is keyed "host:port"; each entry's Handlers is keyed by
+  // path, and a proxy handler carries the local origin it forwards to.
+  for (const [hostPort, entry] of Object.entries((conf && conf.Web) || {})) {
+    const lastColon = String(hostPort).lastIndexOf(':');
+    if (lastColon < 0) continue;
+    const host = hostPort.slice(0, lastColon);
+    const publicPort = hostPort.slice(lastColon + 1);
 
-    // ServeConfig.Web is keyed "host:port"; each entry's Handlers is keyed by
-    // path, and a proxy handler carries the local origin it forwards to.
-    for (const [hostPort, entry] of Object.entries((conf && conf.Web) || {})) {
-      const lastColon = String(hostPort).lastIndexOf(':');
-      if (lastColon < 0) continue;
-      const host = hostPort.slice(0, lastColon);
-      const publicPort = hostPort.slice(lastColon + 1);
-
-      for (const [handlerPath, handler] of Object.entries((entry && entry.Handlers) || {})) {
-        const proxy = handler && handler.Proxy;
-        if (!proxy) continue;
-        // "http://127.0.0.1:8070" — take the port only for a loopback target,
-        // since that is what "serve this local program" looks like.
-        const m = String(proxy).match(/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?/i);
-        if (!m) continue;
-        const localPort = m[1] || '80';
-        // Prefer the root handler when one host serves several paths.
-        if (!map.has(localPort) || handlerPath === '/') {
-          map.set(localPort, { host, port: publicPort, path: handlerPath || '/' });
-        }
+    for (const [handlerPath, handler] of Object.entries((entry && entry.Handlers) || {})) {
+      const proxy = handler && handler.Proxy;
+      if (!proxy) continue;
+      // "http://127.0.0.1:8070" — take the port only for a loopback target,
+      // since that is what "serve this local program" looks like.
+      const m = String(proxy).match(/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?/i);
+      if (!m) continue;
+      const localPort = m[1] || '80';
+      // Prefer the root handler when one host serves several paths.
+      if (!map.has(localPort) || handlerPath === '/') {
+        map.set(localPort, { host, port: publicPort, path: handlerPath || '/' });
       }
     }
-  } catch (err) {
-    // Tailscale absent, serve unconfigured, or the CLI timed out — cache the
-    // miss so this doesn't re-spawn on every status broadcast.
   }
-
-  tsServeCache = { value: map, at: now };
   return map;
 }
 
-// Test seam: prime the memoized map without shelling out to the CLI.
+// Tailscale absent, serve unconfigured, or the CLI timed out: an empty map.
+const tsServe = createBackgroundLookup(runTailscaleJson(['serve', 'status', '--json']), parseServeMap, new Map());
+
+function getTailscaleServeMap() {
+  return tsServe.get() || new Map();
+}
+
+// Test seam: prime the map without shelling out to the CLI (null: forget it).
 function __setTailscaleServeCacheForTests(map) {
-  tsServeCache = { value: map, at: map ? Date.now() : 0 };
+  tsServe.set(map);
 }
 
 // Public https URL for a locally-served port, or null when it isn't served.
@@ -1217,7 +1224,10 @@ app.use((req, res, next) => {
 
 // Room for a restored backup (config + quick commands + settings).
 app.use(express.json({ limit: '2mb' }));
-app.use(express.static('public'));
+// The page's own files, compressed and cache-friendly (see static-assets.js).
+const assets = createAssetServer({ root: path.join(__dirname, 'public') });
+app.use(assets.middleware);
+app.use(express.static(path.join(__dirname, 'public')));
 
 // xterm.js for the SSH terminal, served from node_modules because the CSP only
 // allows same-origin scripts. Only these three files are exposed.
@@ -1232,7 +1242,7 @@ app.get('/vendor/:file', (req, res, next) => {
   if (!mod) return next();
   let file;
   try { file = require.resolve(mod); } catch (_) { return res.status(404).end(); }
-  res.sendFile(file);
+  assets.sendFile(req, res, file);
 });
 
 // Gate the whole API behind the token — reads included. /api/config and the log
@@ -3780,6 +3790,9 @@ async function startServer() {
     // Begin probing running programs' ports so cards can show listening vs
     // running-but-not-serving.
     startHealthProbes();
+    // Ask tailscale up front, so the first page load already has the answers.
+    tsDnsName.refresh();
+    tsServe.refresh();
 
     // Launch any programs marked with autostart: true
     launchAutostart(activeConfig);

@@ -53,7 +53,7 @@ async function startManager() {
   ].map(([id, body]) => {
     fs.mkdirSync(path.join(projects, id), { recursive: true });
     fs.writeFileSync(path.join(projects, id, 'Start.sh'), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
-    return { id, name: id[0].toUpperCase() + id.slice(1), path: path.join(projects, id), env: {} };
+    return { id, name: id[0].toUpperCase() + id.slice(1), path: path.join(projects, id), env: id === 'idle' ? { PORT: '18099' } : {} };
   });
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ programs }));
 
@@ -79,6 +79,7 @@ async function startManager() {
   if (!output.includes('Server listening')) throw new Error(`manager did not start:\n${output}`);
   await fetch(`http://127.0.0.1:${port}/api/programs/chatty/start`, { method: 'POST', headers: { Authorization: `Bearer ${TOKEN}` } });
   return {
+    port,
     url: `http://127.0.0.1:${port}/`,
     stop: () => { child.kill('SIGINT'); setTimeout(() => fs.rmSync(dir, { recursive: true, force: true }), 1500); }
   };
@@ -174,6 +175,25 @@ test('dashboard in the browser', async (t) => {
     await page.fill('#terminalPasswordInput', 'S3cret pass!');
     await page.press('#terminalPasswordInput', 'Enter');
     await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('got:[S3cret pass!]'), null, { timeout: 5000 });
+  });
+
+  await t.test('opened by its Tailscale IP: program links use that IP, not the MagicDNS name', async () => {
+    const ctx = await browser.newContext({ ...devices['Pixel 7'] });
+    // Stand in for http://100.64.0.1:<port> (this machine's Tailscale IP).
+    const viaIp = `http://100.64.0.1:${manager.port}`;
+    await ctx.route(`${viaIp}/**`, async (route) => {
+      route.fulfill({ response: await route.fetch({ url: route.request().url().replace(viaIp, `http://127.0.0.1:${manager.port}`) }) });
+    });
+    const page = await ctx.newPage();
+    await signIn(page, `${viaIp}/`);
+    const links = await page.$$eval('[data-program-id="idle"] .program-url', as => as.map(a => a.href));
+    assert.ok(links.includes('http://100.64.0.1:18099/'), JSON.stringify(links));
+    assert.ok(!links.some(l => l.includes('.ts.net')), JSON.stringify(links));
+    // Opened any other way (here 127.0.0.1), the link keeps the name.
+    const byName = await (await browser.newContext()).newPage();
+    await signIn(byName, manager.url);
+    const named = await byName.$$eval('[data-program-id="idle"] .program-url', as => as.map(a => a.href));
+    assert.ok(named.includes('http://manager-box.tail.ts.net:18099/'), JSON.stringify(named));
   });
 
   await t.test('dark mode follows the system setting', async () => {

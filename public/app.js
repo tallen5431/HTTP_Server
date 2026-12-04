@@ -153,6 +153,17 @@ function updateConnectionIndicator() {
 // Boot sequence: learn whether auth is required (via the open /api/health), then
 // either prompt for the token or load everything.
 async function init() {
+  // With a saved token there's nothing to wait for: load the programs at the
+  // same time as the auth check instead of one round trip after it (it adds
+  // up on a slow phone connection). A wrong token still ends at sign-in.
+  const startLoading = () => {
+    fetchDefaultBrowseDir();
+    fetchPrograms();
+    connectWebSocket();
+    refreshUpdateBadge();
+  };
+  if (apiToken) startLoading();
+
   try {
     const res = await fetch('/api/health');
     const health = await res.json();
@@ -164,15 +175,12 @@ async function init() {
   updateConnectionIndicator();
   updateAuthUi();
 
-  if (authEnabled && !apiToken) {
+  if (apiToken) return; // already loading
+  if (authEnabled) {
     openLoginModal();
     return; // wait for sign-in before connecting
   }
-
-  fetchDefaultBrowseDir();
-  fetchPrograms();
-  connectWebSocket();
-  refreshUpdateBadge();
+  startLoading();
 }
 
 // Resolve a program URL against the current browser origin.
@@ -195,6 +203,30 @@ function isLocalProgramHostname(hostname) {
 
 function isTailscaleHostname(hostname) {
   return /\.ts\.net$/i.test(String(hostname || ''));
+}
+
+// A Tailscale IP (100.64.0.0/10), as in http://100.92.90.118:3000.
+function isTailscaleIp(hostname) {
+  const m = /^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(String(hostname || ''));
+  return Boolean(m && Number(m[1]) >= 64 && Number(m[1]) <= 127);
+}
+
+// The manager page was opened by its Tailscale IP: a program's plain-http
+// Tailscale link uses that same IP rather than the MagicDNS name. The IP
+// evidently works from this device, while the name may not resolve on it
+// (on Android, Private DNS bypasses Tailscale's DNS). https links from
+// `tailscale serve` keep the name: their certificate is for it.
+function forViewer(entry) {
+  const host = (window.location && window.location.hostname) || '';
+  if (!entry || entry.kind !== 'tailscale' || !isTailscaleIp(host)) return entry;
+  try {
+    const url = new URL(entry.url);
+    if (url.protocol !== 'http:' || !isTailscaleHostname(url.hostname)) return entry;
+    url.hostname = host;
+    return { ...entry, url: url.toString().replace(/\/$/, '') };
+  } catch (_) {
+    return entry;
+  }
 }
 
 function resolveProgramUrl(rawUrl, program = {}) {
@@ -265,7 +297,7 @@ function safeHttpUrl(u) {
 // where the manager is being viewed from: over Tailscale -> the Tailscale URL,
 // on the LAN -> the Local URL. Falls back to the legacy single `url`.
 function pickBestUrl(program = {}) {
-  const list = Array.isArray(program.urls) ? program.urls : [];
+  const list = Array.isArray(program.urls) ? program.urls.map(forViewer) : [];
   if (list.length) {
     const host = (window.location && window.location.hostname) || '';
     const onTailscale = isTailscaleHostname(host) || host.startsWith('100.');
@@ -749,7 +781,7 @@ function updateProgramCard(card, program) {
   const btnOpen = card.querySelector('.btn-open');
 
   const urlList = Array.isArray(program.urls) && program.urls.length
-    ? program.urls
+    ? program.urls.map(forViewer)
     : (resolvedUrl ? [{ label: '', url: resolvedUrl, kind: 'custom' }] : []);
 
   urlContainer.innerHTML = '';
