@@ -274,3 +274,19 @@ test('a crash restart due during a restore happens once the restore is done', as
   assert.strictEqual(m.runs('flaky'), 2);
   await m.api('POST', '/api/programs/flaky/stop');
 });
+
+test('systemctl stop/restart (SIGTERM) stops the programs before the manager exits', async (t) => {
+  const m = await startManager([
+    { id: 'plain', script: 'exec sleep 1041' },
+    { id: 'stubborn', script: "(trap '' TERM; exec sleep 1042) &\nwait" }
+  ]);
+  t.after(() => { m.stop(); try { execFileSync('pkill', ['-9', '-f', 'sleep 104[12]']); } catch (_) { /* none */ } });
+  await m.api('POST', '/api/programs/plain/start');
+  await m.api('POST', '/api/programs/stubborn/start');
+  await waitFor(() => pgrepCount('sleep 1041') === 1 && pgrepCount('sleep 1042') === 1, 5000, 'both to run');
+  m.child.kill('SIGTERM');
+  await waitFor(() => m.child.exitCode !== null, 15000, 'the manager to exit');
+  assert.strictEqual(m.child.exitCode, 0);
+  assert.strictEqual(pgrepCount('sleep 1041'), 0, 'no orphaned program');
+  assert.strictEqual(pgrepCount('sleep 1042'), 0, 'not even one that ignores SIGTERM');
+});

@@ -3842,27 +3842,28 @@ async function startServer() {
     if (updateTimer.unref) updateTimer.unref();
   });
 
-  // Graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\nShutting down server...');
-
-    server.close(() => {
-      console.log('Server stopped');
-      process.exit(0);
-    });
-
-    remoteHosts.closeAllTerminalSessions();
+  // Graceful shutdown: Ctrl+C (SIGINT), and SIGTERM from `systemctl stop` /
+  // `systemctl restart`, `kill`, Docker... Stop every program and wait until
+  // it has really exited (force-killing what's left) before exiting: exiting
+  // first would leave programs running with no manager, still holding their
+  // ports, and the next manager's autostart would find those ports taken.
+  let shuttingDownBySignal = false;
+  const shutdown = (signal) => {
+    if (shuttingDownBySignal) return; // a second Ctrl+C while stopping: keep waiting
+    shuttingDownBySignal = true;
+    console.log(`\n[manager] ${signal}: stopping programs and shutting down...`);
     managerShuttingDown = true;
     cancelAllPendingRestarts();
-
-    // Kill all running child processes (whole group each, so nothing is orphaned)
-    for (const [id, proc] of processes.entries()) {
-      if (proc.isRunning) {
-        console.log(`Stopping ${id}...`);
-        signalProcessTree(proc, 'SIGTERM');
-      }
-    }
-  });
+    try { remoteHosts.closeAllTerminalSessions(); } catch (_) { /* best effort */ }
+    server.close();
+    for (const client of wss.clients) { try { client.terminate(); } catch (_) { /* gone */ } }
+    stopAllProgramsAndWait(8000).then(() => {
+      console.log('[manager] Stopped');
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 // Start the server only when run directly, so the module can be required for
